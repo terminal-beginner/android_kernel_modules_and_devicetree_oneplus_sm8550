@@ -13,6 +13,7 @@
 #include <linux/pm_qos.h>
 #include <linux/cpumask.h>
 #include <linux/string_helpers.h>
+#include <linux/spinlock.h>
 
 #include <trace/hooks/sched.h>
 #include <trace/hooks/power.h>
@@ -34,6 +35,9 @@ static int cl_debug;
 static int cl_reset_on_vsync;
 static int cl_update_on_change = 1;
 static s64 cl_chk_margin_ns;
+#define CL_MAX_FRAME_GAP_NS (250LL * NSEC_PER_MSEC)
+static DEFINE_RAW_SPINLOCK(cl_frame_lock);
+static DEFINE_RAW_SPINLOCK(cl_state_lock);
 
 /* active state statistics */
 static s64 active_acc_ts_ns;
@@ -99,7 +103,8 @@ static int cl_simple_weight[8];
 static int cl_boost_weight = 80;
 static int cl_adaptive_weight = 1;
 static s64 cl_adaptive_weight_ratio = 100;
-static int cl_adaptive_weight_min;
+/* Do not nearly erase runnable utilization on an early frame callback. */
+static int cl_adaptive_weight_min = 50;
 static int cl_adaptive_weight_max = 100;
 static int amu_enable;
 static int cl_amu_update_min_duration;
@@ -137,7 +142,7 @@ static int cl_const_cyc_factor = 7; /* close to max capacity */
 static int cl_default_usage = 200;
 static int cl_usage_only_count_const_cyc = 1;
 
-static int cl_tp_enable = 1;
+static int cl_tp_enable;
 
 static char *cl_reason_msg[CL_REASON_MAX] = {
 	"ACTIVE",
@@ -250,21 +255,28 @@ static void cl_trig_cpufreq_update(int cpu)
 static void cl_update_active(int val, s64 now, int reason)
 {
 	s64 acc_delta;
+	unsigned long flags;
 
+	raw_spin_lock_irqsave(&cl_state_lock, flags);
+	now = max(now, active_acc_update_ts_ns);
 	if (cl_active) {
 		acc_delta = now - active_acc_update_ts_ns;
-		if (acc_delta > 0)
+		if (acc_delta > 0 && acc_delta <= CL_MAX_FRAME_GAP_NS)
 			active_acc_ts_ns += acc_delta;
 	}
 	active_acc_update_ts_ns = now;
-	cl_active = val;
-	cl_tp_int(CL_TP_ACTIVE, cl_active, CL_TP_CRIT);
+	WRITE_ONCE(cl_active, val);
+	cl_tp_int(CL_TP_ACTIVE, val, CL_TP_CRIT);
 	cl_tp_int(CL_TP_ACTIVE_REASON, reason, CL_TP_CRIT);
+	raw_spin_unlock_irqrestore(&cl_state_lock, flags);
 }
 
 
 static inline bool cl_usage_chk(void)
 {
+	if (!READ_ONCE(amu_enable) || READ_ONCE(cl_usage_hist_update_cnt))
+		return false;
+
 	if (cl_usage_curr - cl_usage_avg > cl_aware_usage_dyn_limit)
 		return false;
 
@@ -277,19 +289,38 @@ static inline bool cl_usage_chk(void)
 	return true;
 }
 
+static void cl_expire_active(bool ed_active)
+{
+	s64 now, margin;
+
+	if (!READ_ONCE(cl_active))
+		return;
+	now = ktime_get_boottime_ns();
+	margin = READ_ONCE(cl_chk_margin_ns);
+	if (READ_ONCE(cl_aware_ed_task) && ed_active)
+		cl_update_active(0, now, CL_REASON_ED_TASK_BREAK);
+	else if (READ_ONCE(cl_aware_long_period) &&
+		 now - margin > max(READ_ONCE(cl_aware_long_period_ts), 1))
+		cl_update_active(0, now, CL_REASON_LONG_PERIOD_BREAK);
+}
+
 static unsigned long weighted_util(int cpu, unsigned long orig)
 {
-	int w = cl_simple_weight[cpu];
+	int w, lower, upper;
+	s64 ratio;
 
-	if (cl_adaptive_weight) {
-		if (cl_adaptive_weight_ratio > 0) {
-			w = max(cl_adaptive_weight_min, (int) cl_adaptive_weight_ratio);
-			w = min(w, cl_adaptive_weight_max);
-		}
+	if (cpu < 0 || cpu >= ARRAY_SIZE(cl_simple_weight))
+		return orig;
+	w = READ_ONCE(cl_simple_weight[cpu]);
+	if (READ_ONCE(cl_adaptive_weight)) {
+		ratio = READ_ONCE(cl_adaptive_weight_ratio);
+		lower = clamp(READ_ONCE(cl_adaptive_weight_min), 1, 100);
+		upper = clamp(READ_ONCE(cl_adaptive_weight_max), lower, 100);
+		if (ratio > 0)
+			w = clamp_t(s64, ratio, lower, upper);
 	}
 
-	orig = orig * w / 100;
-	return orig;
+	return mult_frac(orig, clamp(w, 1, 100), 100);
 }
 
 unsigned long cl_util(int cpu, unsigned long orig, bool ed_active)
@@ -300,10 +331,9 @@ unsigned long cl_util(int cpu, unsigned long orig, bool ed_active)
 	if (!cl_enable)
 		return orig;
 
-	if (cl_aware_ed_task && cl_active && ed_active)
-		cl_update_active(0, ktime_get_ns(), CL_REASON_ED_TASK_BREAK);
+	cl_expire_active(ed_active);
 
-	result = cl_active ? weighted_util(cpu, orig) : orig;
+	result = READ_ONCE(cl_active) ? weighted_util(cpu, orig) : orig;
 	delta = orig - result;
 	cl_tp_cpu_ul(CL_TP_UTIL_ORIG, cpu, orig, CL_TP_INFO);
 	cl_tp_cpu_ul(CL_TP_UTIL_RESULT, cpu, result, CL_TP_INFO);
@@ -319,10 +349,10 @@ unsigned long cl_boost_util(int cpu, unsigned long orig, bool ed_active)
 	if (!cl_enable)
 		return orig;
 
-	if (cl_aware_ed_task && cl_active && ed_active)
-		cl_update_active(0, ktime_get_ns(), CL_REASON_ED_TASK_BREAK);
+	cl_expire_active(ed_active);
 
-	result = cl_active ? (orig * cl_boost_weight / 100) : orig;
+	result = READ_ONCE(cl_active) ?
+		mult_frac(orig, clamp(READ_ONCE(cl_boost_weight), 1, 100), 100) : orig;
 
 	if (cl_debug)
 		pr_err("%s: cpu %d orig %lu scaled %lu\n", __func__, cpu, orig, result);
@@ -337,7 +367,7 @@ static int proc_active_show(struct seq_file *m, void *v)
 	s64 acc_cur, total = 0;
 	s64 reasons[CL_REASON_MAX] = {0};
 
-	s64 now = ktime_get_ns();
+	s64 now = ktime_get_boottime_ns();
 	s64 active_delta = active_acc_ts_ns - active_ts_ns;
 	s64 active_full = now - active_chk_duration_ts_ns;
 
@@ -355,7 +385,7 @@ static int proc_active_show(struct seq_file *m, void *v)
 
 	seq_puts(m, "active,full,%\n");
 	seq_printf(m, "%lld,%lld,%lld\n",
-		active_delta, active_full, active_delta * 100 / active_full);
+		active_delta, active_full, active_full > 0 ? active_delta * 100 / active_full : 0);
 	active_chk_duration_ts_ns = now;
 	active_ts_ns = active_acc_ts_ns;
 
@@ -402,7 +432,7 @@ static const struct proc_ops proc_active_fops = {
 };
 
 void cl_enq_update(int pid) {
-	s64 now = ktime_get_ns();
+	s64 now = ktime_get_boottime_ns();
 
 	if (!cl_enable)
 		return;
@@ -418,25 +448,40 @@ void cl_enq_update(int pid) {
 EXPORT_SYMBOL_GPL(cl_enq_update);
 
 void cl_chk_margin(int pid) {
-	s64 now = ktime_get_ns();
-	s64 delta = 0;
+	s64 now;
+	s64 delta = 0, old_ratio;
 	int reason = CL_REASON_ACTIVE;
+	bool was_active, need_update;
+	unsigned long flags;
 
-	if (!cl_enable) {
-		if (cl_active) {
-			cl_trig_cpufreq_update(-1);
+	raw_spin_lock_irqsave(&cl_frame_lock, flags);
+	now = ktime_get_boottime_ns();
+	was_active = READ_ONCE(cl_active);
+	old_ratio = READ_ONCE(cl_adaptive_weight_ratio);
+
+	if (!READ_ONCE(cl_enable)) {
+		if (was_active)
 			cl_update_active(0, now, CL_REASON_NOT_ENABLE);
-		}
-		return;
+		goto out;
 	}
 
 	delta = now - cl_td_prev_ns;
+	/* No valid vsync yet, a stale callback, or a screen-off gap. */
+	if (cl_td_period_ns <= 0 || cl_td_period_ns > CL_MAX_FRAME_GAP_NS ||
+	    delta < 0 || delta > CL_MAX_FRAME_GAP_NS ||
+	    now >= cl_td_next_ns) {
+		WRITE_ONCE(cl_adaptive_weight_ratio, 100);
+		cl_update_active(0, now, CL_REASON_RENDER_DELAY_BREAK);
+		goto out;
+	}
+
 	active_acc_frame_cnt += 1;
 	active_acc_frame_duration += delta;
-	cl_adaptive_weight_ratio = delta * 100 / cl_td_period_ns;
+	WRITE_ONCE(cl_adaptive_weight_ratio,
+		   clamp_t(s64, delta * 100 / cl_td_period_ns, 1, 100));
 	cl_tp_int(CL_TP_WEIGHT_RATIO, cl_adaptive_weight_ratio, CL_TP_CRIT);
 
-	if (cl_td_next_ns - now < cl_td_period_ns * cl_frame_margin / 100) {
+	if (cl_td_next_ns - now < cl_td_period_ns * clamp(READ_ONCE(cl_frame_margin), 0, 100) / 100) {
 		/* condition 1, remind margin large than margin_thres */
 		cl_update_active(0, now, CL_REASON_FRAME_MARGIN_BREAK);
 	} else if (now <= cl_aware_boost_ts + cl_aware_boost_hyst) {
@@ -468,36 +513,62 @@ void cl_chk_margin(int pid) {
 			cl_main_enq);
 	}
 
-	cl_trig_cpufreq_update(-1);
-	cl_chk_margin_ns = now;
+out:
+	WRITE_ONCE(cl_chk_margin_ns, now);
+	/* Inactive frames do not require eight synchronous governor callbacks. */
+	need_update = was_active != READ_ONCE(cl_active) ||
+		(READ_ONCE(cl_active) && READ_ONCE(cl_adaptive_weight) &&
+		 old_ratio != READ_ONCE(cl_adaptive_weight_ratio));
+	raw_spin_unlock_irqrestore(&cl_frame_lock, flags);
+	if (need_update)
+		cl_trig_cpufreq_update(-1);
 }
 EXPORT_SYMBOL_GPL(cl_chk_margin);
 
 static int cl_cal_usage(s64 period, s64 now)
 {
 	int i, j;
-	s64 total_const_cyc = 0;
-	int usage = cl_default_usage;
+	u64 total_const_cyc = 0;
+	int factor = READ_ONCE(cl_const_cyc_factor);
+	int usage = READ_ONCE(cl_default_usage);
+	bool reset = false;
 
+	if (!READ_ONCE(amu_enable) || period <= 0)
+		return usage;
 	for_each_possible_cpu(i) {
+		if (i >= MAX_CPU_CNT)
+			return usage;
 		if (cl_usage_only_count_const_cyc) {
 			j = SYS_AMU_CONST_CYC;
-			cl_amu_frame_curr.cyc[i][j] = per_cpu(amu_cntr, i).val[j];
-			cl_amu_data.cyc[i][j] = cl_amu_frame_curr.cyc[i][j] - cl_amu_frame_prev.cyc[i][j];
+			cl_amu_frame_curr.cyc[i][j] = READ_ONCE(per_cpu(amu_cntr, i).val[j]);
+			if (cl_amu_frame_curr.cyc[i][j] < cl_amu_frame_prev.cyc[i][j]) {
+				reset = true;
+				cl_amu_data.cyc[i][j] = 0;
+			} else {
+				cl_amu_data.cyc[i][j] = cl_amu_frame_curr.cyc[i][j] - cl_amu_frame_prev.cyc[i][j];
+			}
 			cl_amu_frame_prev.cyc[i][j] = cl_amu_frame_curr.cyc[i][j];
 		} else {
 			for (j = 0; j < SYS_AMU_MAX; j++) {
-				cl_amu_frame_curr.cyc[i][j] = per_cpu(amu_cntr, i).val[j];
-				cl_amu_data.cyc[i][j] = cl_amu_frame_curr.cyc[i][j] - cl_amu_frame_prev.cyc[i][j];
+				cl_amu_frame_curr.cyc[i][j] = READ_ONCE(per_cpu(amu_cntr, i).val[j]);
+				if (cl_amu_frame_curr.cyc[i][j] < cl_amu_frame_prev.cyc[i][j]) {
+					reset = true;
+					cl_amu_data.cyc[i][j] = 0;
+				} else {
+					cl_amu_data.cyc[i][j] = cl_amu_frame_curr.cyc[i][j] - cl_amu_frame_prev.cyc[i][j];
+				}
 				cl_amu_frame_prev.cyc[i][j] = cl_amu_frame_curr.cyc[i][j];
 			}
 		}
 	}
 
-	if (likely(cl_const_cyc_factor > 0)) {
+	if (reset)
+		return usage;
+
+	if (likely(factor > 0 && factor <= 1024)) {
 		int cores = cpumask_weight(cpu_possible_mask);
 		/* calculate const cycle for 8 cores, and scale to current cores */
-		s64 total_const_cyc_max = (period / (s64) (cl_const_cyc_factor << 3)) * cores;
+		s64 total_const_cyc_max = (period / (s64) (factor << 3)) * cores;
 
 		if (cl_debug)
 			pr_err("cores: %d\b", cores);
@@ -506,9 +577,10 @@ static int cl_cal_usage(s64 period, s64 now)
 			return usage;
 
 		for_each_possible_cpu(i) {
-			total_const_cyc += cl_amu_data.cyc[i][SYS_AMU_CONST_CYC];
+			total_const_cyc += min_t(u64, cl_amu_data.cyc[i][SYS_AMU_CONST_CYC],
+					      total_const_cyc_max);
 		}
-		usage = total_const_cyc * 100 / total_const_cyc_max;
+		usage = min_t(u64, 200, total_const_cyc * 100 / total_const_cyc_max);
 	}
 
 	return usage;
@@ -570,8 +642,7 @@ static void cl_init_amu(void)
 	 */
 	if (IS_ENABLED(CONFIG_ARM64_AMU_EXTN) && cpus_have_const_cap(ARM64_HAS_AMU_EXTN)) {
 #ifdef CONFIG_ARCH_QCOM
-		register_trace_android_vh_scheduler_tick(amu_update_tick_handler, NULL);
-		amu_enable = 1;
+		amu_enable = !register_trace_android_vh_scheduler_tick(amu_update_tick_handler, NULL);
 #else
 		amu_enable = 0;
 #endif
@@ -580,21 +651,49 @@ static void cl_init_amu(void)
 
 void cl_chk_td_period(bool from_app)
 {
-	s64 now = ktime_get_ns();
+	s64 now;
 	s64 next = 0;
 	s64 period = 0;
-	s64 prev = cl_td_prev_ns;
-	bool need_update_freq = false;
+	s64 prev;
+	bool need_update_freq = false, was_active;
+	unsigned long flags;
 
-	if (!cl_enable) {
-		if (cl_active) {
-			cl_trig_cpufreq_update(-1);
+	raw_spin_lock_irqsave(&cl_frame_lock, flags);
+	now = ktime_get_boottime_ns();
+	prev = cl_td_prev_ns;
+	was_active = READ_ONCE(cl_active);
+	if (!READ_ONCE(cl_enable)) {
+		if (was_active)
 			cl_update_active(0, now, CL_REASON_NOT_ENABLE);
-		}
-		return;
+		cl_td_prev_ns = 0;
+		cl_td_period_ns = 0;
+		goto out;
 	}
 
-	period = now - cl_td_prev_ns;
+	period = now - prev;
+	if (!prev || period <= 0 || period > CL_MAX_FRAME_GAP_NS) {
+		/* Re-prime frame timing/AMU baselines after resume or a missed frame. */
+		int cpu, j;
+
+		cl_td_prev_ns = now;
+		cl_td_next_ns = now;
+		cl_td_period_ns = 0;
+		WRITE_ONCE(cl_adaptive_weight_ratio, 100);
+		cl_usage_hist_update_cnt = clamp(READ_ONCE(cl_usage_hist_dyn), 1, CL_USAGE_HIST_SIZE);
+		cl_usage_index = 0;
+		cl_usage_sum = 0;
+		cl_usage_avg = 0;
+		cl_usage_curr = 0;
+		memset(cl_usage_hist, 0, sizeof(cl_usage_hist));
+		for_each_possible_cpu(cpu) {
+			if (cpu >= MAX_CPU_CNT)
+				break;
+			for (j = 0; j < SYS_AMU_MAX; j++)
+				cl_amu_frame_prev.cyc[cpu][j] = READ_ONCE(per_cpu(amu_cntr, cpu).val[j]);
+		}
+		cl_update_active(0, now, CL_REASON_RENDER_DELAY_BREAK);
+		goto out;
+	}
 	next = now + period;
 
 	/* update vsync period */
@@ -611,8 +710,9 @@ void cl_chk_td_period(bool from_app)
 	/* standalone counting busy window */
 	if (cl_aware_usage) {
 		int curr;
+		int hist = clamp(READ_ONCE(cl_usage_hist_dyn), 1, CL_USAGE_HIST_SIZE);
 
-		cl_usage_index = (cl_usage_index + 1) % cl_usage_hist_dyn;
+		cl_usage_index = (cl_usage_index + 1) % hist;
 		curr = cl_usage_index;
 
 		if (!cl_usage_hist_update_cnt) {
@@ -623,14 +723,16 @@ void cl_chk_td_period(bool from_app)
 
 			cl_usage_curr = cl_usage_hist[curr];
 			cl_usage_sum += cl_usage_curr;
-			cl_usage_avg = cl_usage_sum / cl_usage_hist_dyn;
+			cl_usage_avg = cl_usage_sum / hist;
 			if (!cl_usage_chk())
 				cl_update_active(0, now, CL_REASON_AWARE_USAGE_BREAK);
 
 			cl_tp_int(CL_TP_USAGE, cl_usage_curr, CL_TP_CRIT);
 			cl_tp_int(CL_TP_USAGE_AVG, cl_usage_avg, CL_TP_CRIT);
 		} else {
-			if (cl_usage_hist_update_cnt-- == cl_usage_hist_dyn) {
+			/* Consume this sample so the first post-warmup delta is one frame. */
+			cl_cal_usage(period, now);
+			if (cl_usage_hist_update_cnt-- == hist) {
 				memset(&cl_usage_hist, 0, sizeof(int) * CL_USAGE_HIST_SIZE);
 			}
 
@@ -664,9 +766,6 @@ void cl_chk_td_period(bool from_app)
 		td_acc_frame_duration += period;
 	}
 
-	if (need_update_freq)
-		cl_trig_cpufreq_update(-1);
-
 	cl_tp_ll(CL_TP_TD_PERIOD, period, CL_TP_CRIT);
 
 	if (cl_debug) {
@@ -677,6 +776,11 @@ void cl_chk_td_period(bool from_app)
 				cl_td_period_ns,
 				from_app);
 	}
+out:
+	need_update_freq |= was_active != READ_ONCE(cl_active);
+	raw_spin_unlock_irqrestore(&cl_frame_lock, flags);
+	if (need_update_freq)
+		cl_trig_cpufreq_update(-1);
 }
 EXPORT_SYMBOL_GPL(cl_chk_td_period);
 
@@ -698,8 +802,8 @@ void android_vh_freq_qos_update_request(void *unused, struct freq_qos_request *r
 			/* pull high */
 			if (cl_debug)
 				pr_err("%s: val %d %d\n", __func__, old_value, new_value);
-			cl_update_active(0, ktime_get_ns(), CL_REASON_AWARE_BOOST_BREAK);
-			cl_aware_boost_ts = ktime_get_ns();
+			cl_update_active(0, ktime_get_boottime_ns(), CL_REASON_AWARE_BOOST_BREAK);
+			cl_aware_boost_ts = ktime_get_boottime_ns();
 		}
 	}
 }
@@ -710,7 +814,7 @@ static void android_rvh_after_enqueue_task(void *unused, struct rq *rq,
 {
 	if (!cl_enable) {
 		if (cl_active) {
-			cl_update_active(0, ktime_get_ns(), CL_REASON_NOT_ENABLE);
+			cl_update_active(0, ktime_get_boottime_ns(), CL_REASON_NOT_ENABLE);
 		}
 		return;
 	}
@@ -722,13 +826,13 @@ static void android_rvh_after_enqueue_task(void *unused, struct rq *rq,
 	if (cl_aware_ed_task) {
 		struct walt_rq *wrq = (struct walt_rq *) rq->android_vendor_data1;
 		if (wrq->ed_task) {
-			cl_update_active(0, ktime_get_ns(), CL_REASON_ED_TASK_BREAK);
+			cl_update_active(0, ktime_get_boottime_ns(), CL_REASON_ED_TASK_BREAK);
 			return;
 		}
 	}
 
 	if (cl_aware_long_period) {
-		s64 now = ktime_get_ns();
+		s64 now = ktime_get_boottime_ns();
 
 		if (now - cl_chk_margin_ns > cl_aware_long_period_ts) {
 			cl_update_active(0, now, CL_REASON_LONG_PERIOD_BREAK);
@@ -740,6 +844,7 @@ static void android_rvh_after_enqueue_task(void *unused, struct rq *rq,
 static ssize_t proc_cl_usage_hist_dyn_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
 {
 	int val, ret;
+	unsigned long flags;
 
 	ret = kstrtoint_from_user(buf, count, 0, &val);
 	if (ret)
@@ -751,8 +856,15 @@ static ssize_t proc_cl_usage_hist_dyn_write(struct file *file, const char __user
 	if (val <= 0)
 		return -EINVAL;
 
-	cl_usage_hist_dyn = val;
-	cl_usage_hist_update_cnt = cl_usage_hist_dyn;
+	raw_spin_lock_irqsave(&cl_frame_lock, flags);
+	WRITE_ONCE(cl_usage_hist_dyn, val);
+	cl_usage_hist_update_cnt = val;
+	cl_usage_index = 0;
+	cl_usage_sum = 0;
+	cl_usage_avg = 0;
+	cl_usage_curr = 0;
+	memset(cl_usage_hist, 0, sizeof(cl_usage_hist));
+	raw_spin_unlock_irqrestore(&cl_frame_lock, flags);
 
 	pr_err("%s: %d\n", __func__, cl_usage_hist_dyn);
 
@@ -1041,7 +1153,7 @@ static ssize_t proc_cl_core_ctl_write(struct file *file, const char __user *buf,
 
 	/* BLOCK hyst */
 	if (cl_enable == 0) {
-		cl_aware_block_ts = ktime_get_ns();
+		cl_aware_block_ts = ktime_get_boottime_ns();
 	}
 
 	return count;
@@ -1198,7 +1310,7 @@ void cl_init(struct proc_dir_entry *dir)
 		pr_info("vendor hook registe succeed\n");
 	}
 
-	active_acc_update_ts_ns = ktime_get_ns();
+	active_acc_update_ts_ns = ktime_get_boottime_ns();
 
 	cl_init_amu();
 
