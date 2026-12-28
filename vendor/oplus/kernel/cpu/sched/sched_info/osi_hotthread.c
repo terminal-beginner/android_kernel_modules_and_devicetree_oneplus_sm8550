@@ -254,14 +254,14 @@ void jank_hotthread_update_tick(struct task_struct *p, u64 now)
 
 
 	now_idx = time2winidx(now);
-	if (unlikely(g_over_load)) {
+	if (unlikely(READ_ONCE(g_over_load))) {
 		insert_hot_thread(ots, p, now_idx);
 		count_rq_num(cpu);
 	}
 	timestamp = task_track[cluster_id].track[now_idx].timestamp;
 	timestamp_prewin = hot_thread_top[now_idx][0].timestamp;
 	if (!is_same_idx(timestamp_prewin, now)) {
-		if (unlikely(g_over_load)) {
+		if (unlikely(READ_ONCE(g_over_load))) {
 			get_hot_thread(now_idx, now);
 			cal_rq_num();
 			if (cal_rq_cnt++ >= TICK_PER_WIN) {

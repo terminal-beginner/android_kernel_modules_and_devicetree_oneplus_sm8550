@@ -158,6 +158,41 @@ unsigned long high_load_switch = 0x0F;
 unsigned long high_load_switch;
 #endif
 int g_over_load;
+/* Serialize monitor-state changes against queued high-load work. */
+static DEFINE_SPINLOCK(hotthread_state_lock);
+
+static void set_hotthread_overload(bool overloaded)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hotthread_state_lock, flags);
+	WRITE_ONCE(g_over_load, overloaded && high_load_switch &&
+		   (control_array[PERSEC_REPORT_SWITCH] & 1));
+	spin_unlock_irqrestore(&hotthread_state_lock, flags);
+}
+
+static void set_load_monitor_enable(unsigned long enable)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hotthread_state_lock, flags);
+	WRITE_ONCE(high_load_switch, enable);
+	if (!enable)
+		WRITE_ONCE(g_over_load, 0);
+	spin_unlock_irqrestore(&hotthread_state_lock, flags);
+}
+
+static void set_load_monitor_control(unsigned int bit, u8 enabled)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hotthread_state_lock, flags);
+	WRITE_ONCE(control_array[bit], enabled);
+	if (!(control_array[PERSEC_REPORT_SWITCH] & 1))
+		WRITE_ONCE(g_over_load, 0);
+	spin_unlock_irqrestore(&hotthread_state_lock, flags);
+}
+
 static struct delayed_work high_load_work;
 static struct delayed_work short_high_load_work;
 static struct delayed_work cpus_proc_static_work;
@@ -735,7 +770,7 @@ void check_lowload(void)
 			data = 0;
 			osi_debug("check_lowload:dt[0]:%d", data);
 			send_to_user(ALL_GROUP_BACK_TO_LOW, 1, &data);
-			g_over_load = 0;/*stop get hot thread*/
+			set_hotthread_overload(false);/* stop get hot thread */
 			memset(hot_thread_top, 0, sizeof(hot_thread_top));
 		}
 	}
@@ -845,9 +880,9 @@ static void high_load_tickfn(struct work_struct *work)
 		}
 	}
 
-	if (control_array[PERSEC_REPORT_SWITCH] & 1) {
+	if (READ_ONCE(control_array[PERSEC_REPORT_SWITCH]) & 1) {
 		if (action_ctl_struct.bits_type) {
-			g_over_load = 1;/*start get hot thread*/
+			set_hotthread_overload(true);/* start get hot thread */
 			highload_report_sample();
 		}
 	}
@@ -856,7 +891,7 @@ HIGHLOAD_END:
 	if (check_intervals >= CPU_LOAD_TIMER_RATE) {
 		high_load_count_reset();
 	}
-	if (control_array[PERSEC_REPORT_SWITCH] & 1)
+	if (READ_ONCE(control_array[PERSEC_REPORT_SWITCH]) & 1)
 		check_lowload();
 	schedule_delayed_work(&high_load_work, usecs_to_jiffies(DETECT_PERIOD));
 }
@@ -1348,7 +1383,7 @@ static ssize_t proc_clm_enable_write(struct file *file,
 		}
 	}
 
-	high_load_switch = enable;
+	set_load_monitor_enable(enable);
 
 	return count;
 }
@@ -1562,7 +1597,7 @@ static ssize_t proc_clm_mux_switch_write(struct file *file,
 	function_bits = clm_mux_switch >> FUNCTION_BITS;
 	if ((function_bits <= 0) || ffs(function_bits) > MAX_SWITH_NUM)
 		goto done;
-	control_array[ffs(function_bits) - 1] = clm_mux_switch & 1;
+	set_load_monitor_control(ffs(function_bits) - 1, clm_mux_switch & 1);
 
 	if (control_array[ACTIVE_GRAB_BIT] & 1)
 		schedule_delayed_work(&grab_hotthread_work, usecs_to_jiffies(ACTIVE_GRABTHREAD_DURATION));
@@ -1737,7 +1772,7 @@ void jank_calcload_exit(void)
 		high_load_count_reset();
 		cancel_delayed_work_sync(&high_load_work);
 	}
-	high_load_switch = 0;
+	set_load_monitor_enable(0);
 
 	pid_stat_clear();
 	destroy_cpu_netlink();
