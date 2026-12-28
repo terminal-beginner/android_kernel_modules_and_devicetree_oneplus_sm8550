@@ -542,6 +542,11 @@ int ipa3_rmnet_ctl_xmit(struct sk_buff *skb)
 			rmnet_ctl_ipa3_ctx->stats.tx_pkt_dropped++;
 			rmnet_ctl_ipa3_ctx->stats.tx_byte_dropped +=
 				skb->len;
+			/* The failed submission has no TX completion callback. */
+			if (atomic_read(
+				&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts) == 0)
+				ipa_pm_deferred_deactivate(
+					rmnet_ctl_ipa3_ctx->rmnet_ctl_pm_hdl);
 			spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock,
 				flags);
 			kfree_skb(skb);
