@@ -611,8 +611,8 @@ static void oplus_mm_config_init_defaults(void)
 
 	uxmem_cfg = oplus_read_mm_config(module_name_uxmem_opt);
 	if (uxmem_cfg) {
-		uxmem_cfg->page_pool_order0_mb = 48;
-		uxmem_cfg->page_pool_order1_mb = 4;
+		uxmem_cfg->page_pool_order0_mb = 96;
+		uxmem_cfg->page_pool_order1_mb = 8;
 	}
 }
 
