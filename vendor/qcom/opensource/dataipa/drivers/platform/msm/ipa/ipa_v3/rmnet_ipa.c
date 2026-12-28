@@ -1536,7 +1536,9 @@ send:
 				dev->name);
 			dev_kfree_skb_any(skb);
 			dev->stats.tx_dropped++;
-			return NETDEV_TX_OK;
+			ret = NETDEV_TX_OK;
+			/* No completion will release the PM votes on this error. */
+			goto out;
 		}
 		ret = NETDEV_TX_BUSY;
 		goto out;
