@@ -31,7 +31,6 @@ struct kmem_cache *hot_thread_struct_cachep;
 extern unsigned long high_load_switch;
 extern int g_over_load;
 
-static struct task_track_cpu task_track[MAX_CLUSTER];
 struct hot_thread_struct  hot_thread_top[JANK_WIN_CNT][TOP_THREAD_CNT];
 
 struct hot_thread_node {
@@ -134,7 +133,7 @@ static int find_in_plist(struct task_struct *p, int cpuctl_id)
 	return -ESRCH;
 }
 
-static int insert_hot_thread(struct oplus_task_struct *ots, struct task_struct *p, u32 now_idx)
+static int insert_hot_thread(struct task_struct *p)
 {
 	struct hot_thread_node  *hot_thread_node;
 	unsigned long flags;
@@ -240,25 +239,20 @@ static void cal_rq_num(void)
 /* updated in each tick */
 void jank_hotthread_update_tick(struct task_struct *p, u64 now)
 {
-	struct oplus_task_struct *ots;
-	u64 timestamp, timestamp_prewin;
+	u64 timestamp_prewin;
 	u32 now_idx;
-	u32 cpu, cluster_id;
 	static int cal_rq_cnt;
 
 	if (!p)
 		return;
-	ots = get_oplus_task_struct(p);
-	cpu = p->cpu;
-	cluster_id = get_cluster_id(cpu);
-
 
 	now_idx = time2winidx(now);
 	if (unlikely(READ_ONCE(g_over_load))) {
-		insert_hot_thread(ots, p, now_idx);
+		u32 cpu = p->cpu;
+
+		insert_hot_thread(p);
 		count_rq_num(cpu);
 	}
-	timestamp = task_track[cluster_id].track[now_idx].timestamp;
 	timestamp_prewin = hot_thread_top[now_idx][0].timestamp;
 	if (!is_same_idx(timestamp_prewin, now)) {
 		if (unlikely(READ_ONCE(g_over_load))) {
