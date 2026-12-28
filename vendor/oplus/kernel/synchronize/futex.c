@@ -471,7 +471,11 @@ void android_vh_alter_futex_plist_add_handler(void *unused, struct plist_node *n
 	sleep_start = schedstat_val(se->statistics.sleep_start);
 
 	if (sleep_start) {
-		u64 delta = rq_clock(rq) - sleep_start;
+		u64 delta;
+
+		/* task_rq_lock() pins the rq but does not update its clock. */
+		update_rq_clock(rq);
+		delta = rq_clock(rq) - sleep_start;
 
 		if ((s64)delta < 0)
 			delta = 0;
