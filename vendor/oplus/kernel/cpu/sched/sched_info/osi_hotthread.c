@@ -108,13 +108,11 @@ void plist_del(struct plist_node *node, struct plist_head *head)
 	plist_check_head(head);
 }
 
-int find_in_plist(struct task_struct *p,  struct oplus_task_struct *ots)
+static int find_in_plist(struct task_struct *p, int cpuctl_id)
 {
 	struct hot_thread_node *tmp;
 	bool is_find = false;
-	int cpuctl_id;
 
-	cpuctl_id = task_cgroup_id(p);
 	plist_for_each_entry(tmp, &hot_thread_head, node) {
 		if (tmp->hot_thread_struct.pid == p->pid) {
 			/*find the same node, just update hot thread info*/
@@ -153,10 +151,10 @@ static int insert_hot_thread(struct oplus_task_struct *ots, struct task_struct *
 		return -1;
 	}
 	uid = __kuid_val(tcred->uid);
-	rcu_read_unlock();
 	cpuctl_id = task_cgroup_id(p);
+	rcu_read_unlock();
 	raw_spin_lock_irqsave(&hot_thread_lock, flags);
-	if (find_in_plist(p, ots) == -ESRCH) {
+	if (find_in_plist(p, cpuctl_id) == -ESRCH) {
 			hot_thread_node = kmem_cache_zalloc(hot_thread_struct_cachep, GFP_ATOMIC);
 			if (IS_ERR_OR_NULL(hot_thread_node))
 				goto done;
