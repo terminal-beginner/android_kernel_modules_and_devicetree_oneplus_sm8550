@@ -1225,8 +1225,10 @@ int oplus_smart_chg_get_battery_bcc_parameters(char *buf)
 		buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7],
 		buffer[8], buffer[9], buffer[10], buffer[11], buffer[12], buffer[13], buffer[14], buffer[15], buffer[16],
 		buffer[17], buffer[18], vooc_get_fastchg_ing, vooc_get_fast_chg_type, vooc_check_bcc_temp_range,
-		g_smart_chg->voocphy_bcc_fastchg_ing, g_smart_chg->ufcs_charging, oplus_ufcs_check_bcc_temp_range(g_smart_chg),
-		wls_fastchg_charging, oplus_wls_check_bcc_temp_range(g_smart_chg));
+		g_smart_chg->voocphy_bcc_fastchg_ing, g_smart_chg->ufcs_charging,
+		g_smart_chg->ufcs_topic && oplus_ufcs_check_bcc_temp_range(g_smart_chg),
+		wls_fastchg_charging,
+		g_smart_chg->wls_topic && oplus_wls_check_bcc_temp_range(g_smart_chg));
 
 	memset(buf, 0, BCC_PAGE_SIZE);
 	for (i = 0; i < BCC_PARMS_COUNT - 1; i++) {
