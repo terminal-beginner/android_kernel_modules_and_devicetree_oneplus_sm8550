@@ -11,6 +11,7 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/gfp.h>
+#include <linux/ratelimit.h>
 
 #include <oplus_chg.h>
 #include <oplus_chg_module.h>
@@ -194,6 +195,7 @@ static int oplus_smart_chg_get_cool_down_current(struct oplus_smart_charge *smar
 
 static void oplus_smart_chg_quick_mode_check(struct oplus_smart_charge *smart_chg)
 {
+	static DEFINE_RATELIMIT_STATE(quick_mode_log_rs, 60 * HZ, 1);
 	bool quick_mode_check = false;
 	struct timespec ts_now;
 	long diff_time, gain_time_ms;
@@ -308,12 +310,13 @@ static void oplus_smart_chg_quick_mode_check(struct oplus_smart_charge *smart_ch
 
 	smart_chg->quick_mode_gain_time_ms = smart_chg->quick_mode_gain_time_ms + gain_time_ms;
 
-	chg_err("quick_mode_gain_time_ms:%ld, start_cap:%d, stop_cap:%d, "
-		"start_time:%ld, stop_time:%ld, diff_time:%ld, gain_time_ms:%ld,"
-		"batt_curve_current=%d, current_cool_down=%d, current_normal_cool_down=%d\n",
-		smart_chg->quick_mode_gain_time_ms, smart_chg->quick_mode_start_cap, smart_chg->quick_mode_stop_cap,
-		smart_chg->quick_mode_start_time, smart_chg->quick_mode_time.tv_sec, diff_time, gain_time_ms,
-		batt_curve_current, current_cool_down, current_normal_cool_down);
+	if (oplus_log_level >= LOG_LEVEL_DEBUG && __ratelimit(&quick_mode_log_rs))
+		chg_debug("quick_mode_gain_time_ms:%ld, start_cap:%d, stop_cap:%d, "
+			"start_time:%ld, stop_time:%ld, diff_time:%ld, gain_time_ms:%ld,"
+			"batt_curve_current=%d, current_cool_down=%d, current_normal_cool_down=%d\n",
+			smart_chg->quick_mode_gain_time_ms, smart_chg->quick_mode_start_cap, smart_chg->quick_mode_stop_cap,
+			smart_chg->quick_mode_start_time, smart_chg->quick_mode_time.tv_sec, diff_time, gain_time_ms,
+			batt_curve_current, current_cool_down, current_normal_cool_down);
 }
 
 static void oplus_smart_chg_quick_mode_check_work(struct work_struct *work)
