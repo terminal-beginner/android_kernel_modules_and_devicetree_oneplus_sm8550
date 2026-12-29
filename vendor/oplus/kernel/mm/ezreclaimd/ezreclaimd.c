@@ -7,6 +7,7 @@
 #include <linux/swap.h>
 #include <linux/device.h>
 #include <linux/memcontrol.h>
+#include <linux/math64.h>
 
 #include "ezreclaimd.h"
 
@@ -95,6 +96,8 @@ struct ezr_struct {
 	unsigned int thrashing_file_pct, thrashing_anon_pct;
 	unsigned long last_file_lru, last_anon_lru;
 	unsigned long last_ws_refault_file, last_ws_refault_anon;
+	unsigned long last_refault_poll;
+	bool refault_sample_valid;
 
 	struct timer_list refault_timer;
 	struct wait_queue_head ezreclaimd_wait;
@@ -456,17 +459,37 @@ static void ezr_vh_tune_swappiness(void *data, int *swappiness)
 	*swappiness = 2;
 }
 
+static unsigned int refault_pct(unsigned long ws, unsigned long last_ws,
+				unsigned long lru, unsigned long elapsed,
+				unsigned long window)
+{
+	u64 pct;
+
+	if (ws < last_ws || !elapsed)
+		return 0;
+
+	/* Express the rate per nominal window, rather than per delayed tick. */
+	pct = div64_u64((u64)(ws - last_ws) * 100 * window,
+			(u64)(lru + 1) * elapsed);
+	return min_t(u64, pct, UINT_MAX);
+}
+
 static void refault_poll_timer_fn(struct timer_list *unused)
 {
 	struct ezr_struct *data = &g_ezr;
+	unsigned long now = jiffies;
+	unsigned long elapsed = now - data->last_refault_poll;
 	unsigned long lru, ws;
+	bool valid = data->refault_sample_valid && elapsed &&
+		     elapsed <= 2 * data->window_sz_hz;
 
 	/* calc thrash file */
 	lru = global_node_page_state(NR_ACTIVE_FILE) +
 		global_node_page_state(NR_INACTIVE_FILE);
 	ws = global_node_page_state_pages(WORKINGSET_REFAULT_FILE);
-	data->thrashing_file_pct = (ws - data->last_ws_refault_file) * 100 /
-		(data->last_file_lru + 1);
+	data->thrashing_file_pct = valid ?
+		refault_pct(ws, data->last_ws_refault_file, data->last_file_lru,
+			    elapsed, data->window_sz_hz) : 0;
 	data->last_ws_refault_file = ws;
 	data->last_file_lru = lru;
 
@@ -474,13 +497,16 @@ static void refault_poll_timer_fn(struct timer_list *unused)
 	lru = global_node_page_state(NR_ACTIVE_ANON) +
 		global_node_page_state(NR_INACTIVE_ANON);
 	ws = global_node_page_state_pages(WORKINGSET_REFAULT_ANON);
-	data->thrashing_anon_pct = (ws - data->last_ws_refault_anon) * 100 /
-		(data->last_anon_lru + 1);
+	data->thrashing_anon_pct = valid ?
+		refault_pct(ws, data->last_ws_refault_anon, data->last_anon_lru,
+			    elapsed, data->window_sz_hz) : 0;
 	data->last_ws_refault_anon = ws;
 	data->last_anon_lru = lru;
+	data->last_refault_poll = now;
+	data->refault_sample_valid = true;
 
 	if (data->thrashing_file_pct > 10 || data->thrashing_anon_pct > 10)
-		ezr_logi("thrashing_file_pct: %d thrashing_anon_pct: %d\n",
+		ezr_logi("thrashing_file_pct: %u thrashing_anon_pct: %u\n",
 			 data->thrashing_file_pct, data->thrashing_anon_pct);
 
 	if (data->thrashing_file_pct > data->thrashing_limit_pct)
@@ -488,14 +514,15 @@ static void refault_poll_timer_fn(struct timer_list *unused)
 	if (data->thrashing_anon_pct > data->thrashing_limit_pct)
 		data->jiffies_anon_thrashing = jiffies + 2 * data->window_sz_hz;
 	wakeup_ezreclaimd();
-	mod_timer(&data->refault_timer, jiffies + data->window_sz_hz);
+	mod_timer(&data->refault_timer, now + data->window_sz_hz);
 }
 
 static void ezr_refault_timer_init(unsigned long window_sz_hz)
 {
 	struct ezr_struct *data = &g_ezr;
 
-	timer_setup(&data->refault_timer, refault_poll_timer_fn, 0);
+	/* Refault polling is advisory; it need not wake an idle CPU. */
+	timer_setup(&data->refault_timer, refault_poll_timer_fn, TIMER_DEFERRABLE);
 	mod_timer(&data->refault_timer, jiffies + data->window_sz_hz);
 	ezr_logi("timer enable, window_size: %lu\n", data->window_sz_hz);
 }
