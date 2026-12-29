@@ -1430,6 +1430,7 @@ static int ipa3_wwan_change_mtu(struct net_device *dev, int new_mtu)
 static netdev_tx_t ipa3_wwan_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	int ret = 0;
+	unsigned int len = skb->len;
 	bool qmap_check;
 	struct ipa3_wwan_private *wwan_ptr = netdev_priv(dev);
 	unsigned long flags;
@@ -1511,6 +1512,8 @@ send:
 		       dev->name, ret);
 		dev_kfree_skb_any(skb);
 		dev->stats.tx_dropped++;
+		if (atomic_read(&wwan_ptr->outstanding_pkts) == 0)
+			ipa_pm_deferred_deactivate(rmnet_ipa3_ctx->q6_pm_hdl);
 		spin_unlock_irqrestore(&wwan_ptr->lock, flags);
 		return NETDEV_TX_OK;
 	}
@@ -1545,7 +1548,7 @@ send:
 	}
 
 	dev->stats.tx_packets++;
-	dev->stats.tx_bytes += skb->len;
+	dev->stats.tx_bytes += len;
 	ret = NETDEV_TX_OK;
 out:
 	if (atomic_read(&wwan_ptr->outstanding_pkts) == 0) {
