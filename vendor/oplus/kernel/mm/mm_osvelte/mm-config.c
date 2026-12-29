@@ -53,33 +53,7 @@ unsigned long cmdline_mm_reserved_1;
 static LIST_HEAD(config_list);
 static int read_ram_gb(void)
 {
-	int ram = -1;
-	unsigned long total = sys_totalram();
-
-	if (kasan_enabled()) {
-		osvelte_logi("kasan enabled, add 1/8 to total\n");
-		total = total / 7 * 8;
-	}
-
-	if (total < MEM_1GB)
-		ram = RAM_1GB;
-	else if (total < MEM_2GB)
-		ram = RAM_2GB;
-	else if (total < MEM_3GB)
-		ram = RAM_3GB;
-	else if (total < MEM_4GB)
-		ram = RAM_4GB;
-	else if (total < MEM_6GB)
-		ram = RAM_6GB;
-	else if (total < MEM_8GB)
-		ram = RAM_8GB;
-	else if (total < MEM_12GB)
-		ram = RAM_12GB;
-	else if (total < MEM_16GB)
-		ram = RAM_16GB;
-	else if (total < MEM_24GB)
-		ram = RAM_24GB;
-	return ram;
+	return RAM_8GB;
 }
 
 static void config_boost_pool_show(struct seq_file *m, struct config_data *cd)
@@ -170,6 +144,10 @@ static void parse_uxmem_opt_dt(const struct device_node *root)
 		osvelte_loge("page_pool_order1_mb %d too large, set to %d\n", config->page_pool_order1_mb, MAX_UXMEM_POOL_SIZE);
 		config->page_pool_order1_mb = MAX_UXMEM_POOL_SIZE;
 	}
+
+	/* Device-specific 8GB UX memory pool. */
+	config->page_pool_order0_mb = 48;
+	config->page_pool_order1_mb = 4;
 
 	data = kzalloc(sizeof(*data), GFP_KERNEL);
 	if (!data) {
