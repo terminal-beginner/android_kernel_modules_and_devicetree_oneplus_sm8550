@@ -178,6 +178,7 @@ int ipa3_register_rmnet_ctl_cb(
 
 int ipa3_unregister_rmnet_ctl_cb(void)
 {
+	unsigned long flags;
 	/* check ipa3_ctx existed or not */
 	if (!ipa3_ctx) {
 		IPADBG("IPA driver haven't initialized\n");
@@ -207,11 +208,15 @@ int ipa3_unregister_rmnet_ctl_cb(void)
 	rmnet_ctl_ipa3_ctx->cb_info.stop_cb_user_data = NULL;
 	rmnet_ctl_ipa3_ctx->cb_info.rx_notify_cb = NULL;
 	rmnet_ctl_ipa3_ctx->cb_info.rx_notify_cb_user_data = NULL;
+	spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 	if (rmnet_ctl_ipa3_ctx->state == IPA_RMNET_CTL_REGD)
-		rmnet_ctl_ipa3_ctx->state = IPA_RMNET_CTL_NOT_REG;
+		WRITE_ONCE(rmnet_ctl_ipa3_ctx->state, IPA_RMNET_CTL_NOT_REG);
 	else
-		rmnet_ctl_ipa3_ctx->state = IPA_RMNET_CTL_PIPE_READY;
+		WRITE_ONCE(rmnet_ctl_ipa3_ctx->state, IPA_RMNET_CTL_PIPE_READY);
+	spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 
+	cancel_delayed_work_sync(&rmnet_ctl_wakeup_work);
+	skb_queue_purge(&rmnet_ctl_ipa3_ctx->tx_queue);
 	ipa3_rmnet_ctl_deregister_pm_client();
 	mutex_unlock(&rmnet_ctl_ipa3_ctx->lock);
 
@@ -534,6 +539,7 @@ int ipa3_rmnet_ctl_xmit(struct sk_buff *skb)
 		kfree_skb(skb);
 		return 0;
 	}
+	atomic_inc(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts);
 	spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 
 	len = skb->len;
@@ -543,6 +549,7 @@ int ipa3_rmnet_ctl_xmit(struct sk_buff *skb)
 	 */
 	ret = ipa3_tx_dp(IPA_CLIENT_APPS_WAN_LOW_LAT_PROD, skb, NULL);
 	if (ret) {
+		atomic_dec(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts);
 		if (ret == -EPIPE) {
 			IPAERR("Low lat fatal: pipe is not valid\n");
 			spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock,
@@ -561,13 +568,21 @@ int ipa3_rmnet_ctl_xmit(struct sk_buff *skb)
 			return 0;
 		}
 		spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
+		if (READ_ONCE(rmnet_ctl_ipa3_ctx->state) != IPA_RMNET_CTL_START) {
+			rmnet_ctl_ipa3_ctx->stats.tx_pkt_dropped++;
+			rmnet_ctl_ipa3_ctx->stats.tx_byte_dropped += len;
+			kfree_skb(skb);
+			ret = 0;
+			goto out;
+		}
 		skb_queue_head(&rmnet_ctl_ipa3_ctx->tx_queue, skb);
+		queue_delayed_work(rmnet_ctl_ipa3_ctx->wq,
+			&rmnet_ctl_wakeup_work, msecs_to_jiffies(1));
 		ret = 0;
 		goto out;
 	}
 
 	spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
-	atomic_inc(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts);
 	rmnet_ctl_ipa3_ctx->stats.tx_pkt_sent++;
 	rmnet_ctl_ipa3_ctx->stats.tx_byte_sent += len;
 	ret = 0;
@@ -589,23 +604,27 @@ static void rmnet_ctl_wakeup_ipa(struct work_struct *work)
 	int len = 0;
 
 	/* calling from WQ */
+	if (READ_ONCE(rmnet_ctl_ipa3_ctx->state) != IPA_RMNET_CTL_START)
+		return;
 	ret = ipa_pm_activate_sync(rmnet_ctl_ipa3_ctx->rmnet_ctl_pm_hdl);
 	if (ret) {
 		IPAERR("[%s] fatal: ipa pm activate failed %d\n",
 			__func__, ret);
-		queue_delayed_work(rmnet_ctl_ipa3_ctx->wq,
-			&rmnet_ctl_wakeup_work,
-			msecs_to_jiffies(1));
+		if (READ_ONCE(rmnet_ctl_ipa3_ctx->state) == IPA_RMNET_CTL_START)
+			queue_delayed_work(rmnet_ctl_ipa3_ctx->wq,
+				&rmnet_ctl_wakeup_work, msecs_to_jiffies(1));
 		return;
 	}
 
 	spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 	/* dequeue the skb */
-	while (skb_queue_len(&rmnet_ctl_ipa3_ctx->tx_queue) > 0) {
+	while (READ_ONCE(rmnet_ctl_ipa3_ctx->state) == IPA_RMNET_CTL_START &&
+	       skb_queue_len(&rmnet_ctl_ipa3_ctx->tx_queue) > 0) {
 		skb = skb_dequeue(&rmnet_ctl_ipa3_ctx->tx_queue);
 		if (skb == NULL)
 			continue;
 		len = skb->len;
+		atomic_inc(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts);
 		spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 		/*
 		 * both data packets and command will be routed to
@@ -613,6 +632,7 @@ static void rmnet_ctl_wakeup_ipa(struct work_struct *work)
 		 */
 		ret = ipa3_tx_dp(IPA_CLIENT_APPS_WAN_LOW_LAT_PROD, skb, NULL);
 		if (ret) {
+			atomic_dec(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts);
 			if (ret == -EPIPE) {
 				/* try to drain skb from queue if pipe teardown */
 				IPAERR_RL("Low lat fatal: pipe is not valid\n");
@@ -630,7 +650,6 @@ static void rmnet_ctl_wakeup_ipa(struct work_struct *work)
 			goto delayed_work;
 		}
 
-		atomic_inc(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts);
 		spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 		rmnet_ctl_ipa3_ctx->stats.tx_pkt_sent++;
 		rmnet_ctl_ipa3_ctx->stats.tx_byte_sent += len;
@@ -639,16 +658,17 @@ static void rmnet_ctl_wakeup_ipa(struct work_struct *work)
 	goto out;
 
 delayed_work:
-	queue_delayed_work(rmnet_ctl_ipa3_ctx->wq,
-		&rmnet_ctl_wakeup_work,
-		msecs_to_jiffies(1));
+	if (READ_ONCE(rmnet_ctl_ipa3_ctx->state) == IPA_RMNET_CTL_START)
+		queue_delayed_work(rmnet_ctl_ipa3_ctx->wq,
+			&rmnet_ctl_wakeup_work, msecs_to_jiffies(1));
 out:
+	spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 	if (atomic_read(
 		&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts)
 		== 0) {
 		ipa_pm_deferred_deactivate(rmnet_ctl_ipa3_ctx->rmnet_ctl_pm_hdl);
 	}
-
+	spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 }
 
 /**
@@ -680,11 +700,10 @@ static void apps_rmnet_ctl_tx_complete_notify(void *priv,
 		return;
 	}
 
-	atomic_dec(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts);
-
-	if (atomic_read(
-		&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts) == 0)
+	spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
+	if (atomic_dec_and_test(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts))
 		ipa_pm_deferred_deactivate(rmnet_ctl_ipa3_ctx->rmnet_ctl_pm_hdl);
+	spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
 
 	kfree_skb(skb);
 }
