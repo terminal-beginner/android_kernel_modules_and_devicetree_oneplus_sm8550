@@ -8,6 +8,7 @@
 #include <linux/device.h>
 #include <linux/memcontrol.h>
 #include <linux/math64.h>
+#include <linux/kthread.h>
 
 #include "ezreclaimd.h"
 
@@ -1229,6 +1230,7 @@ static int __init ezreclaimable_init(void)
 {
 	int ret;
 	struct ezr_struct *ezrs = &g_ezr;
+	struct task_struct *task;
 	unsigned long total_ram;
 	struct kobject *ezr_sysfs_kobj;
 	struct kobject *oplus_mm_kobj = NULL;
@@ -1265,7 +1267,8 @@ static int __init ezreclaimable_init(void)
 	ret = sysfs_create_group(ezr_sysfs_kobj, &attr_group);
 	if (ret) {
 		ezr_loge("failed to create syfs attr group\n");
-		kobject_put(oplus_mm_kobj);
+		kobject_put(ezr_sysfs_kobj);
+		return ret;
 	}
 	ezr_logi("stage1: create sysfs group\n");
 
@@ -1284,21 +1287,37 @@ static int __init ezreclaimable_init(void)
 		ezr_wmarks[EZR_WM_MIN] = (SZ_1M / PAGE_SIZE * 512);
 	}
 
+	/* Allocate the worker before installing hooks that reference this module. */
+	task = kthread_create(ezreclaimd, ezrs, "ezreclaimd");
+	if (IS_ERR(task)) {
+		ret = PTR_ERR(task);
+		ezr_loge("failed to create ezreclaimd: %d\n", ret);
+		goto err_sysfs;
+	}
+
 	ezr_logi("stage2: resgister vendor hook\n");
 	ret = register_vendor_hooks();
 	if (ret) {
 		ezr_loge("failed to register vendor hook\n");
-		return ret;
+		/* A newly created, not yet woken kthread can be stopped safely. */
+		kthread_stop(task);
+		goto err_sysfs;
 	}
 
-	ezrs->ezreclaimd_task = kthread_run(ezreclaimd, ezrs, "ezreclaimd");
 	ezrs->window_sz_hz = msecs_to_jiffies(1000);
+	ezrs->ezreclaimd_task = task;
 	ezr_set_swapd_pid(ezrs->ezreclaimd_task->tgid);
-	ezr_refault_timer_init(ezrs->window_sz_hz);
 	osvelte_register_symbol(OPLUS_TASK_EZRECLAIMD, ezrs->ezreclaimd_task);
 	ezr_register_nr_pages(&ezreclaimable_nr);
+	wake_up_process(task);
+	ezr_refault_timer_init(ezrs->window_sz_hz);
 	ezr_logi("stage3: init done, window_sz_hz: %lu\n", ezrs->window_sz_hz);
 	return 0;
+
+err_sysfs:
+	sysfs_remove_group(ezr_sysfs_kobj, &attr_group);
+	kobject_put(ezr_sysfs_kobj);
+	return ret;
 }
 
 static void __exit ezreclaimable_exit(void)
