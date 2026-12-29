@@ -3862,6 +3862,13 @@ static int oplus_chg_get_battery_btb_temp_cal(struct battery_chg_dev *bcdev)
 		} else {
 			batt1_con_btb_temp = temp / 1000;
 		}
+	} else if (bcdev->dev && bcdev->dev->of_node &&
+		   of_property_match_string(bcdev->dev->of_node,
+					    "io-channel-names", "batt0_con_therm_adc") >= 0 &&
+		   of_property_match_string(bcdev->dev->of_node,
+					    "io-channel-names", "batt1_con_therm_adc") == -ENODATA) {
+		/* Some boards only declare a single battery connector sensor. */
+		pr_info_once("optional second battery connector sensor not declared\n");
 	} else {
 		chg_err("batt1_con_btb_chan is NULL !\n");
 	}
