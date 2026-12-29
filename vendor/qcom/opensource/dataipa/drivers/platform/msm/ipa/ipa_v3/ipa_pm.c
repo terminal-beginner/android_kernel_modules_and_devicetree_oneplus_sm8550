@@ -982,7 +982,7 @@ static int ipa_pm_activate_helper(struct ipa_pm_client *client, bool sync)
 	/* we got the clocks */
 	if (result == 0) {
 		client->state = IPA_PM_ACTIVATED;
-		if (client->group == IPA_PM_GROUP_APPS)
+		if (!client->skip_clk_vote && client->group == IPA_PM_GROUP_APPS)
 			__pm_stay_awake(client->wlock);
 		spin_unlock_irqrestore(&client->state_lock, flags);
 		activate_client(client->hdl);

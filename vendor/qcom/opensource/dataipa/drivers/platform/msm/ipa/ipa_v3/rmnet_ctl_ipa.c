@@ -127,6 +127,8 @@ int ipa3_register_rmnet_ctl_cb(
 	void *user_data3, void *rx_data),
 	void *user_data3)
 {
+	int ret;
+
 	/* check ipa3_ctx existed or not */
 	if (!ipa3_ctx) {
 		IPADBG("rmnet_ctl_ctx haven't initialized\n");
@@ -150,6 +152,13 @@ int ipa3_register_rmnet_ctl_cb(
 		mutex_unlock(&rmnet_ctl_ipa3_ctx->lock);
 		return -EEXIST;
 	}
+	/* Do not publish callbacks or a ready state without a valid PM client. */
+	ret = ipa3_rmnet_ctl_register_pm_client();
+	if (ret) {
+		mutex_unlock(&rmnet_ctl_ipa3_ctx->lock);
+		return ret;
+	}
+
 	rmnet_ctl_ipa3_ctx->cb_info.ready_cb = ipa_rmnet_ctl_ready_cb;
 	rmnet_ctl_ipa3_ctx->cb_info.ready_cb_user_data = user_data1;
 	rmnet_ctl_ipa3_ctx->cb_info.stop_cb = ipa_rmnet_ctl_stop_cb;
@@ -162,7 +171,6 @@ int ipa3_register_rmnet_ctl_cb(
 		(*ipa_rmnet_ctl_ready_cb)(user_data1);
 		rmnet_ctl_ipa3_ctx->state = IPA_RMNET_CTL_START;
 	}
-	ipa3_rmnet_ctl_register_pm_client();
 	mutex_unlock(&rmnet_ctl_ipa3_ctx->lock);
 	IPADBG("rmnet_ctl registered successfually\n");
 	return 0;
