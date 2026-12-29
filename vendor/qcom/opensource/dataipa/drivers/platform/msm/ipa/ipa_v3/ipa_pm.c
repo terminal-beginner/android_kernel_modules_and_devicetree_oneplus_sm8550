@@ -426,9 +426,8 @@ static void activate_work_func(struct work_struct *work)
 		IPA_PM_ERR("unexpected state %d\n", client->state);
 		WARN_ON(1);
 	}
-	spin_unlock_irqrestore(&client->state_lock, flags);
-
 	complete_all(&client->complete);
+	spin_unlock_irqrestore(&client->state_lock, flags);
 
 	if (dec_clk) {
 		if (!client->skip_clk_vote) {
@@ -938,7 +937,7 @@ static int ipa_pm_activate_helper(struct ipa_pm_client *client, bool sync)
 	spin_lock_irqsave(&client->state_lock, flags);
 	IPA_PM_DBG_STATE(client->hdl, client->name, client->state);
 
-	if (IPA_PM_STATE_IN_PROGRESS(client->state)) {
+	while (IPA_PM_STATE_IN_PROGRESS(client->state)) {
 		if (sync) {
 			spin_unlock_irqrestore(&client->state_lock, flags);
 			wait_for_completion(&client->complete);
@@ -970,6 +969,7 @@ static int ipa_pm_activate_helper(struct ipa_pm_client *client, bool sync)
 	IPA_ACTIVE_CLIENTS_PREP_SPECIAL(log_info, client->name);
 	if (!client->skip_clk_vote) {
 		if (sync) {
+			reinit_completion(&client->complete);
 			client->state = IPA_PM_ACTIVATE_IN_PROGRESS;
 			spin_unlock_irqrestore(&client->state_lock, flags);
 			IPA_ACTIVE_CLIENTS_INC_SPECIAL(client->name);
@@ -981,11 +981,26 @@ static int ipa_pm_activate_helper(struct ipa_pm_client *client, bool sync)
 
 	/* we got the clocks */
 	if (result == 0) {
+		bool deferred = client->state == IPA_PM_DEACTIVATE_IN_PROGRESS;
+
 		client->state = IPA_PM_ACTIVATED;
 		if (!client->skip_clk_vote && client->group == IPA_PM_GROUP_APPS)
 			__pm_stay_awake(client->wlock);
-		spin_unlock_irqrestore(&client->state_lock, flags);
 		activate_client(client->hdl);
+		if (deferred) {
+			unsigned long delay = IPA_PM_DEFERRED_TIMEOUT;
+
+			if (ipa3_ctx->ipa3_hw_mode == IPA_HW_MODE_VIRTUAL ||
+			    ipa3_ctx->ipa3_hw_mode == IPA_HW_MODE_EMULATION)
+				delay *= 5;
+			client->state = IPA_PM_ACTIVATED_PENDING_DEACTIVATION;
+			queue_delayed_work(ipa_pm_ctx->wq, &client->deactivate_work,
+					   msecs_to_jiffies(delay));
+		}
+		/* The synchronous path does not run activate_work_func(). */
+		if (sync && !client->skip_clk_vote)
+			complete_all(&client->complete);
+		spin_unlock_irqrestore(&client->state_lock, flags);
 		if (sync)
 			do_clk_scaling();
 		else
