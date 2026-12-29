@@ -453,6 +453,12 @@ static unsigned long memcg_lru_pages(struct mem_cgroup *memcg,
 }
 
 /* Shrink by free a batch of pages */
+static bool force_shrink_cancelled(void)
+{
+	return sigismember(&current->pending.signal, SIGUSR2) ||
+	       sigismember(&current->signal->shared_pending.signal, SIGUSR2);
+}
+
 static int force_shrink_batch(struct mem_cgroup * memcg,
 			      unsigned long nr_need_reclaim,
 			      unsigned long *nr_reclaimed,
@@ -464,6 +470,12 @@ static int force_shrink_batch(struct mem_cgroup * memcg,
 
 	while (*nr_reclaimed < nr_need_reclaim) {
 		unsigned long reclaimed;
+
+		/* A pending cancellation should not start another reclaim batch. */
+		if (unlikely(force_shrink_cancelled())) {
+			ret = -EINTR;
+			break;
+		}
 		reclaimed = try_to_free_mem_cgroup_pages(memcg,
 			batch, gfp_mask, may_swap);
 
@@ -473,15 +485,14 @@ static int force_shrink_batch(struct mem_cgroup * memcg,
 		*nr_reclaimed += reclaimed;
 
 		/* Abort shrink when receive SIGUSR2 */
-		if (unlikely(sigismember(&current->pending.signal, SIGUSR2) ||
-			sigismember(&current->signal->shared_pending.signal, SIGUSR2))) {
+		if (unlikely(force_shrink_cancelled())) {
 			log_info("abort shrink while shrinking\n");
 			ret = -EINTR;
 			break;
 		}
 	}
 
-	log_info("%s try to reclaim %lu %s pages and reclaim %lu pages\n",
+	log_dbg("%s try to reclaim %lu %s pages and reclaim %lu pages\n",
 		 MEMCGRP_ITEM(memcg, name), nr_need_reclaim,
 		 chp ? "chp" : "normal", *nr_reclaimed);
 	return ret;
@@ -524,7 +535,7 @@ static unsigned long get_reclaim_pages(struct mem_cgroup *memcg, bool file,
 	if (reclaim_batch > 0 && batch)
 		*batch = reclaim_batch;
 
-	log_info("%s batch %lu, nr_need_reclaim %lu, file %d\n",
+	log_dbg("%s batch %lu, nr_need_reclaim %lu, file %d\n",
 		 chp ? "chp" : "normal page",
 		 *batch, nr_need_reclaim, file);
 	return nr_need_reclaim;
@@ -561,7 +572,7 @@ static unsigned long get_total_memcg_anon_pages(struct mem_cgroup *memcg,
 	chp_zram_anon ? (*chp_zram_anon = chp_zram) : 0;
 	nand_anon ? (*nand_anon = nand) : 0;
 
-	log_info("total: %lu, base_anon: %lu, chp_anon: %lu, zram: %lu, chp_zram: %lu, nand: %lu",
+	log_dbg("total: %lu, base_anon: %lu, chp_anon: %lu, zram: %lu, chp_zram: %lu, nand: %lu",
 		total, base, chp, zram, chp_zram, nand);
 
 	return total;
@@ -595,7 +606,7 @@ static ssize_t mem_cgroup_force_shrink_anon_percent(struct kernfs_open_file *of,
 
 	nr_need_reclaim = total_pages * percent / 100 - zram - chp_zram - nand;
 
-	log_info("%u%% are %lu pages, nr_need_reclaim: %ld",
+	log_dbg("%u%% are %lu pages, nr_need_reclaim: %ld",
 		percent, total_pages * percent / 100, nr_need_reclaim);
 
 	if (nr_need_reclaim <= 0)

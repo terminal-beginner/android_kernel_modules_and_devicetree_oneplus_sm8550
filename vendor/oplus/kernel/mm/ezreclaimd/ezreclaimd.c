@@ -9,6 +9,7 @@
 #include <linux/memcontrol.h>
 #include <linux/math64.h>
 #include <linux/kthread.h>
+#include <linux/ratelimit.h>
 
 #include "ezreclaimd.h"
 
@@ -130,6 +131,8 @@ static unsigned long ezreclaimable_reclaim_cnt;
 static unsigned long ezr_wmarks[NR_EZR_WMARKS];
 static unsigned int ezr_reclaim_timeout = HZ / 2;
 static int ezr_min_avail_buffer, ezr_high_avail_buffer;
+static DEFINE_RATELIMIT_STATE(ezr_refault_log_rs, 5 * HZ, 2);
+static DEFINE_RATELIMIT_STATE(ezr_reclaim_log_rs, 5 * HZ, 3);
 
 atomic_t ezreclaimable_nr = ATOMIC_INIT(0);
 
@@ -506,7 +509,8 @@ static void refault_poll_timer_fn(struct timer_list *unused)
 	data->last_refault_poll = now;
 	data->refault_sample_valid = true;
 
-	if (data->thrashing_file_pct > 10 || data->thrashing_anon_pct > 10)
+	if ((data->thrashing_file_pct > 10 || data->thrashing_anon_pct > 10) &&
+	    __ratelimit(&ezr_refault_log_rs))
 		ezr_logi("thrashing_file_pct: %u thrashing_anon_pct: %u\n",
 			 data->thrashing_file_pct, data->thrashing_anon_pct);
 
@@ -735,7 +739,7 @@ start_over:
 out:
 		mm_trace_fmt_end();
 		reclaim_jiffies = jiffies - start_js;
-		if (flag == WAKEUP_AVAILABLE)
+		if (flag == WAKEUP_AVAILABLE && __ratelimit(&ezr_reclaim_log_rs))
 			ezr_logi("wake_flag:1 retries:[%u-%u] avail:%d wm:[%d-%d] ret:%d demote:%lu reclaimed:%lu ezr:%d dur:%u\n",
 				 retries, max_retries,
 				 system_cur_avail_buffers(),
@@ -744,7 +748,7 @@ out:
 				 ezreclaimable_demote_cnt - start_demote,
 				 reclaimed, atomic_read(&ezreclaimable_nr),
 				 jiffies_to_msecs(reclaim_jiffies));
-		else
+		else if (flag == WAKEUP_DEMOTE && __ratelimit(&ezr_reclaim_log_rs))
 			ezr_logi("wake_flag:2 retries:[%u-%u] ret:%d demote:%lu reclaimed:%lu ezr:%d dur:%u\n",
 				 retries, max_retries, ret,
 				 ezreclaimable_demote_cnt - start_demote,
