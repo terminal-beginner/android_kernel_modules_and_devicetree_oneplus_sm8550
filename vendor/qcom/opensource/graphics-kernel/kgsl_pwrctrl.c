@@ -1322,20 +1322,37 @@ int kgsl_pwrctrl_enable_cx_gdsc(struct kgsl_device *device)
 	if (IS_ERR_OR_NULL(regulator))
 		return 0;
 
-	ret = wait_for_completion_timeout(&pwr->cx_gdsc_gate, msecs_to_jiffies(5000));
-	if (!ret) {
-		dev_err(device->dev, "GPU CX wait timeout. Dumping CX votes:\n");
-		/* Dump the cx regulator consumer list */
-		qcom_clk_dump(NULL, regulator, false);
+	/*
+	 * CX is shared with the SMMU. Dropping KGSL's vote need not
+	 * generate a DISABLE notification while another consumer holds it.
+	 * Give normal collapse (including SMMU autosuspend) time to finish.
+	 * If CX is still logically enabled, use the existing retained-CX
+	 * recovery path rather than blocking a GPU submission for 5 seconds.
+	 * Keep the original timeout for an off or unreadable regulator.
+	 */
+	if (READ_ONCE(pwr->cx_gdsc_wait) &&
+	    !wait_for_completion_timeout(&pwr->cx_gdsc_gate,
+					 msecs_to_jiffies(100))) {
+		if (regulator_is_enabled(regulator) > 0) {
+			dev_warn_ratelimited(device->dev,
+				"CX still voted on; resuming with TLB flush\n");
+		} else if (!wait_for_completion_timeout(&pwr->cx_gdsc_gate,
+							msecs_to_jiffies(4900))) {
+			dev_err(device->dev, "GPU CX wait timeout. Dumping CX votes:\n");
+			qcom_clk_dump(NULL, regulator, false);
+		}
 	}
 
 	ret = regulator_enable(regulator);
-	if (ret)
+	if (ret) {
 		dev_err(device->dev, "Failed to enable CX regulator: %d\n", ret);
+		return ret;
+	}
 
+	/* Reacquire the vote before restoring translations on retained CX. */
+	WRITE_ONCE(pwr->cx_gdsc_wait, false);
 	kgsl_mmu_send_tlb_hint(&device->mmu, false);
-	pwr->cx_gdsc_wait = false;
-	return ret;
+	return 0;
 }
 
 static int kgsl_pwtctrl_enable_gx_gdsc(struct kgsl_device *device)
@@ -1355,14 +1372,17 @@ static int kgsl_pwtctrl_enable_gx_gdsc(struct kgsl_device *device)
 void kgsl_pwrctrl_disable_cx_gdsc(struct kgsl_device *device)
 {
 	struct regulator *regulator = device->pwrctrl.cx_gdsc;
+	int ret;
 
 	if (IS_ERR_OR_NULL(regulator))
 		return;
 
 	kgsl_mmu_send_tlb_hint(&device->mmu, true);
 	reinit_completion(&device->pwrctrl.cx_gdsc_gate);
-	device->pwrctrl.cx_gdsc_wait = true;
-	regulator_disable(regulator);
+	WRITE_ONCE(device->pwrctrl.cx_gdsc_wait, true);
+	ret = regulator_disable(regulator);
+	if (ret)
+		dev_err_ratelimited(device->dev, "Failed to disable CX regulator: %d\n", ret);
 }
 
 static void kgsl_pwrctrl_disable_gx_gdsc(struct kgsl_device *device)
@@ -1432,7 +1452,7 @@ static int kgsl_cx_gdsc_event(struct notifier_block *nb,
 	struct kgsl_device *device = container_of(pwr, struct kgsl_device, pwrctrl);
 	u32 val;
 
-	if (!(event & REGULATOR_EVENT_DISABLE) || !pwr->cx_gdsc_wait)
+	if (!(event & REGULATOR_EVENT_DISABLE) || !READ_ONCE(pwr->cx_gdsc_wait))
 		return 0;
 
 	if (pwr->cx_gdsc_offset) {
@@ -1441,7 +1461,7 @@ static int kgsl_cx_gdsc_event(struct notifier_block *nb,
 			dev_err(device->dev, "GPU CX wait timeout.\n");
 	}
 
-	pwr->cx_gdsc_wait = false;
+	WRITE_ONCE(pwr->cx_gdsc_wait, false);
 	complete_all(&pwr->cx_gdsc_gate);
 
 	return 0;
