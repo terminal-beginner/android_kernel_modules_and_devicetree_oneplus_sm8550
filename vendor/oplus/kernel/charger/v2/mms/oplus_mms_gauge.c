@@ -2201,6 +2201,10 @@ int oplus_get_gauge_type(void)
 		return GAUGE_TYPE_UNKNOW;
 
 	rc = oplus_chg_ic_func(g_mms_gauge->gauge_ic, OPLUS_IC_FUNC_GAUGE_GET_GAUGE_TYPE, &gauge_type);
+	if (rc == -ENOTSUPP) {
+		pr_info_once("optional gauge type query unsupported; using unknown type\n");
+		return GAUGE_TYPE_UNKNOW;
+	}
 	if (rc < 0) {
 		chg_err("can't get gauge type, rc=%d\n", rc);
 		return GAUGE_TYPE_UNKNOW;
