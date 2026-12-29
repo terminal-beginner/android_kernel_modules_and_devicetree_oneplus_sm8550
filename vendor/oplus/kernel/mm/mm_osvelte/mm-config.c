@@ -146,8 +146,8 @@ static void parse_uxmem_opt_dt(const struct device_node *root)
 	}
 
 	/* Device-specific 8GB UX memory pool. */
-	config->page_pool_order0_mb = 48;
-	config->page_pool_order1_mb = 4;
+	config->page_pool_order0_mb = 96;
+	config->page_pool_order1_mb = 8;
 
 	data = kzalloc(sizeof(*data), GFP_KERNEL);
 	if (!data) {
