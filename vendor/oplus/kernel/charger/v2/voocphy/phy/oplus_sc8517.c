@@ -10,6 +10,8 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
+#include <linux/ratelimit.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/err.h>
@@ -31,6 +33,14 @@
 #include "../chglib/oplus_chglib.h"
 #include "oplus_sc8517.h"
 #include "../monitor/oplus_chg_track.h"
+
+/* Sample successful bus transactions without limiting error reports. */
+#define sc8517_periodic(fmt, ...) \
+do { \
+	static DEFINE_RATELIMIT_STATE(_rs, 30 * HZ, 1); \
+	if (oplus_log_level >= LOG_LEVEL_INFO && __ratelimit(&_rs)) \
+		chg_info(fmt, ##__VA_ARGS__); \
+} while (0)
 
 struct sc8517_device {
 	struct device *dev;
@@ -360,7 +370,7 @@ static int sc8517_set_predata(struct oplus_voocphy_manager *chip, u16 val)
 		return ret;
 	}
 
-	chg_info("write predata 0x%0x\n", val);
+	sc8517_periodic("write predata 0x%0x\n", val);
 
 	return ret;
 }
@@ -401,7 +411,7 @@ static int sc8517_get_adapter_info(struct oplus_voocphy_manager *chip)
 	}
 
 	VOOCPHY_DATA16_SPLIT(data, chip->voocphy_rx_buff, chip->vooc_flag);
-	chg_info("data: 0x%0x, vooc_flag: 0x%0x, vooc_rxdata: 0x%0x\n",
+	sc8517_periodic("data: 0x%0x, vooc_flag: 0x%0x, vooc_rxdata: 0x%0x\n",
 		 data, chip->vooc_flag, chip->voocphy_rx_buff);
 
 	return 0;
@@ -595,7 +605,7 @@ static u8 sc8517_get_int_value(struct oplus_voocphy_manager *chip)
 	}
 
 	memcpy(chip->int_column, int_column, sizeof(chip->int_column));
-	chg_info("SC8517_REG_09 -->09~0E[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
+	sc8517_periodic("SC8517_REG_09 -->09~0E[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
 		 chip->int_column[0], chip->int_column[1], chip->int_column[2],
 		 chip->int_column[3], chip->int_column[4], chip->int_column[5]);
 

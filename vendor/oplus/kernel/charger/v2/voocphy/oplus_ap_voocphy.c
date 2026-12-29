@@ -24,6 +24,8 @@
 #include <linux/proc_fs.h>
 #include <linux/pm_qos.h>
 #include <linux/cpufreq.h>
+#include <linux/jiffies.h>
+#include <linux/ratelimit.h>
 
 #include <trace/events/sched.h>
 #include <linux/ktime.h>
@@ -143,6 +145,15 @@ do {					\
 do {                                    \
 	if (voocphy_log_level >= 1)     \
 		printk(KERN_ERR "%s:" fmt, __func__, ##__VA_ARGS__);\
+} while (0)
+
+/* Sample packet telemetry; level 4 enables full tracing. */
+#define voocphy_periodic(level, fmt, ...) \
+do { \
+	static DEFINE_RATELIMIT_STATE(_rs, 30 * HZ, 1); \
+	int _level = READ_ONCE(voocphy_log_level); \
+	if (_level >= 4 || (_level >= (level) && __ratelimit(&_rs))) \
+		printk(KERN_DEBUG "%s:" fmt, __func__, ##__VA_ARGS__); \
 } while (0)
 
 static struct oplus_voocphy_manager *g_voocphy_chip;
@@ -1642,7 +1653,7 @@ static bool oplus_vooc_wake_voocphy_service_work(struct oplus_voocphy_manager *c
 
 	if (oplus_voocphy_get_bidirect_cp_support(chip)) {
 		memcpy(chip->int_column_pre, chip->int_column, sizeof(chip->int_column));
-		voocphy_dbg("request %d 09~0E[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
+		voocphy_periodic(2, "request %d 09~0E[0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x]\n",
 			    request, chip->int_column_pre[0], chip->int_column_pre[1],
 			    chip->int_column_pre[2], chip->int_column_pre[3],
 			    chip->int_column_pre[4], chip->int_column_pre[5]);
@@ -2065,7 +2076,7 @@ ID	BIT7	BIT6	BIT5	BIT4	vooc_head	vooc_move_head
 		voocphy_info("(fastchg_dummy_start or err commu) && adapter_mesg != 0x04");
 		status = VOOCPHY_EUNSUPPORTED;
 	}
-	voocphy_info("%s adapter_mesg=0x%0x", head_str, chip->adapter_mesg);
+	voocphy_periodic(3, "%s adapter_mesg=0x%0x", head_str, chip->adapter_mesg);
 
 	return status;
 }
@@ -3538,7 +3549,7 @@ static int oplus_voocphy_non_vooc20_handle_get_batt_vol_cmd(struct oplus_voocphy
 	}
 	chip->vbat_calc = vbatt;
 
-	voocphy_info( "gauge_vbatt=%d, vbatt=0x%0x, "
+	voocphy_periodic(3, "gauge_vbatt=%d, vbatt=0x%0x, "
 			"data_temp_l=0x%0x, data_temp_h=0x%0x cp:%d %d %d %d %d %d",
 	              chip->gauge_vbatt, vbatt,data_temp_l, data_temp_h, chip->cp_vsys,
 			chip->cp_ichg, chip->cp_vbus, vbatt1, chip->main_batt_icharging, chip->main_vbatt);
@@ -3835,7 +3846,7 @@ static int oplus_voocphy_reply_adapter_mesg(struct oplus_voocphy_manager *chip)
 	    && (chip->fastchg_adapter_ask_cmd != VOOC_CMD_TELL_MODEL_PROCESS)) {
 		chip->fastchg_adapter_ask_cmd = chip->adapter_mesg;
 	}
-	voocphy_info("rx::0x%0x adapter_ask:0x%0x",chip->voocphy_rx_buff, chip->fastchg_adapter_ask_cmd);
+	voocphy_periodic(3, "rx::0x%0x adapter_ask:0x%0x",chip->voocphy_rx_buff, chip->fastchg_adapter_ask_cmd);
 
 	/* handle the adaper request mesg */
 	switch (chip->fastchg_adapter_ask_cmd) {
@@ -4050,13 +4061,13 @@ static int oplus_voocphy_set_txbuff(struct oplus_voocphy_manager *chip)
 			return rc;
 		}
 
-		voocphy_dbg("write txbuff 0x%0x usecs %lld write predata 0x%0x\n", val, duration, val);
+		voocphy_periodic(2, "write txbuff 0x%0x usecs %lld write predata 0x%0x\n", val, duration, val);
 
 		//stop fastchg check
 		chip->fastchg_err_commu = false;
 		chip->fastchg_to_warm = false;
 	} else {
-		voocphy_dbg("write txbuff 0x%0x usecs %lld\n", val, duration);
+		voocphy_periodic(2, "write txbuff 0x%0x usecs %lld\n", val, duration);
 	}
 
 	return 0;
@@ -4081,7 +4092,7 @@ static int oplus_voocphy_send_mesg_to_adapter(struct oplus_voocphy_manager *chip
 		voocphy_info("ask_batt_sys %d\n", chip->ask_batt_sys);
 	}
 
-	voocphy_info("before convert tx_buff[0]=0x%0x, tx_buff[1]=0x%0x",
+	voocphy_periodic(3, "before convert tx_buff[0]=0x%0x, tx_buff[1]=0x%0x",
 	             chip->voocphy_tx_buff[0], chip->voocphy_tx_buff[1]);
 
 	/* convert the tx_buff */
@@ -4092,7 +4103,7 @@ static int oplus_voocphy_send_mesg_to_adapter(struct oplus_voocphy_manager *chip
 	}
 	chip->vooc_move_head = false;
 
-	voocphy_info("tx_buff[0]=0x%0x, tx_buff[1]=0x%0x adapter_ask_cmd = 0x%0x adjust_curr = %d",
+	voocphy_periodic(3, "tx_buff[0]=0x%0x, tx_buff[1]=0x%0x adapter_ask_cmd = 0x%0x adjust_curr = %d",
 	             chip->voocphy_tx_buff[0], chip->voocphy_tx_buff[1], chip->fastchg_adapter_ask_cmd, chip->adjust_curr);
 
 	/* send tx_buff 10 bits to adapter */
@@ -4578,7 +4589,7 @@ irqreturn_t oplus_voocphy_interrupt_handler(struct oplus_voocphy_manager *chip)
 	    chip->cp_ichg < chip->buck_ucp_thre)
 		oplus_dual_chan_buck_reset();
 
-	voocphy_info("pre_adapter_ask: 0x%0x, adapter_ask_cmd: 0x%0x, "
+	voocphy_periodic(3, "pre_adapter_ask: 0x%0x, adapter_ask_cmd: 0x%0x, "
 	             "int_flag: 0x%0x vooc_flag: 0x%0x\n",
 	             chip->pre_adapter_ask_cmd, chip->fastchg_adapter_ask_cmd,
 	             chip->interrupt_flag, chip->vooc_flag);
@@ -5452,7 +5463,7 @@ unsigned char oplus_voocphy_set_fastchg_current(struct oplus_voocphy_manager *ch
 	unsigned char current_pcc = 0;
 	int rc;
 
-	voocphy_info( "max_curr[%d] ap_curr[%d] temp_curr[%d], full_limit[%d] pcc_curr[%d]",
+	voocphy_periodic(3, "max_curr[%d] ap_curr[%d] temp_curr[%d], full_limit[%d] pcc_curr[%d]",
 	              chip->current_max, chip->current_ap, chip->current_batt_temp, chip->current_fcl, chip->current_pcc);
 
 	chip->current_expect = chip->current_max > chip->current_ap ? chip->current_ap : chip->current_max;
@@ -5512,7 +5523,7 @@ unsigned char oplus_voocphy_set_fastchg_current(struct oplus_voocphy_manager *ch
 			return 5;
 		}
 	}
-	voocphy_err("set current expect = %d, current_pcc = %d\n", chip->current_expect, chip->current_pcc);
+	voocphy_periodic(3, "set current expect = %d, current_pcc = %d\n", chip->current_expect, chip->current_pcc);
 
 	return 0;
 }
