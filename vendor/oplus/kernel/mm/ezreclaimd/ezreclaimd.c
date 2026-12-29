@@ -45,6 +45,7 @@ enum ezr_stat_item {
 	EZR_RC_FAILED_ORDER,
 	/* misc */
 	EZR_SHRINK_IGNORE_FOLIOS,
+	EZR_STOP_NO_PROGRESS,
 	NR_MAX_EZR_STAT,
 	/* do not use */
 	EZR_STOP_UNKNOWN,
@@ -72,6 +73,7 @@ static const char *ezr_stat_item_txt[NR_MAX_EZR_STAT] = {
 	"rcf_order",
 	/* misc */
 	"shrink_ignore",
+	"st_no_progress",
 };
 
 enum wakeup_event_item {
@@ -634,9 +636,11 @@ static int ezreclaimd(void *p)
 {
 	struct task_struct *tsk = current;
 	struct ezr_struct *ezrs = &g_ezr;
-	int retries = 0, max_retries, flag, min_batch;
+	unsigned int retries, max_retries, no_progress, min_batch;
+	unsigned int low, high;
+	int flag;
 	int ret;
-	unsigned long nr;
+	unsigned long nr, demote_before;
 	unsigned long start_demote, reclaimed;
 	unsigned long start_js, reclaim_jiffies;
 
@@ -649,18 +653,23 @@ static int ezreclaimd(void *p)
 		/* initlialize */
 		flag = ezrs->wake_flags;
 		retries = 0;
+		no_progress = 0;
 		reclaimed = 0;
 		start_js = jiffies;
 		start_demote = ezreclaimable_demote_cnt;
 		min_batch = ezrs->min_batch;
 		ret = -1;
-		if (flag == WAKEUP_AVAILABLE)
-			max_retries = M2P(get_high_avail_buffers_value() -
-					  get_min_avail_buffers_value()) / min_batch;
-		else
+		if (flag == WAKEUP_AVAILABLE) {
+			low = get_min_avail_buffers_value();
+			high = get_high_avail_buffers_value();
+			max_retries = high > low ? M2P(high - low) / min_batch : 0;
+		} else {
 			max_retries = M2P(LOOP_BATCH_MB) / min_batch;
+		}
+		/* Always permit one batch, even with equal watermarks. */
+		max_retries = max_t(unsigned int, max_retries, 1);
 
-		mm_trace_fmt_begin("%d,%d,%d", flag, max_retries,
+		mm_trace_fmt_begin("%d,%u,%d", flag, max_retries,
 				   atomic_read(&ezreclaimable_nr));
 start_over:
 		if (ezreclaimd_should_sleep())
@@ -674,22 +683,32 @@ start_over:
 		}
 
 		/* used by abort scan */
-		ezrs->last_demote_cnt = ezreclaimable_demote_cnt;
+		demote_before = READ_ONCE(ezreclaimable_demote_cnt);
+		ezrs->last_demote_cnt = demote_before;
 		nr = try_to_free_mem_cgroup_pages(root_mem_cgroup, min_batch, GFP_KERNEL, true);
 		reclaimed += nr;
+		retries++;
+		/* Demotion may make useful progress without freeing a page. */
+		if (nr || READ_ONCE(ezreclaimable_demote_cnt) != demote_before) {
+			no_progress = 0;
+		} else if (++no_progress >= 2) {
+			ret = EZR_STOP_NO_PROGRESS;
+			inc_ezr_event(ret);
+			goto out;
+		}
 
 		if (time_after_eq(jiffies, start_js + ezr_reclaim_timeout)) {
 			inc_ezr_event(EZR_RC_SLOW);
 			goto out;
 		}
 
-		if (retries++ < max_retries)
+		if (retries < max_retries)
 			goto start_over;
 out:
 		mm_trace_fmt_end();
 		reclaim_jiffies = jiffies - start_js;
 		if (flag == WAKEUP_AVAILABLE)
-			ezr_logi("wake_flag:1 retries:[%d-%d] avail:%d wm:[%d-%d] ret:%d demote:%lu reclaimed:%lu ezr:%d dur:%u\n",
+			ezr_logi("wake_flag:1 retries:[%u-%u] avail:%d wm:[%d-%d] ret:%d demote:%lu reclaimed:%lu ezr:%d dur:%u\n",
 				 retries, max_retries,
 				 system_cur_avail_buffers(),
 				 get_min_avail_buffers_value(),
@@ -698,7 +717,7 @@ out:
 				 reclaimed, atomic_read(&ezreclaimable_nr),
 				 jiffies_to_msecs(reclaim_jiffies));
 		else
-			ezr_logi("wake_flag:2 retries:[%d-%d] ret:%d demote:%lu reclaimed:%lu ezr:%d dur:%u\n",
+			ezr_logi("wake_flag:2 retries:[%u-%u] ret:%d demote:%lu reclaimed:%lu ezr:%d dur:%u\n",
 				 retries, max_retries, ret,
 				 ezreclaimable_demote_cnt - start_demote,
 				 reclaimed, atomic_read(&ezreclaimable_nr),
