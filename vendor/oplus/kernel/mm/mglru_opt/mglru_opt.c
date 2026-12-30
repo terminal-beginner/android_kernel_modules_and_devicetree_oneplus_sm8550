@@ -10,6 +10,7 @@
 #include <trace/hooks/mm.h>
 #include <linux/swap.h>
 #include <linux/proc_fs.h>
+#include <linux/rcupdate.h>
 #include <linux/gfp.h>
 #include <linux/types.h>
 #include <linux/printk.h>
@@ -128,23 +129,33 @@ static int __nocfi register_mglru_opt_vendor_hooks(void)
 	if (ret != 0) {
 		pr_err("register_trace_android_vh_filemap_fault_pre_page_locked failed! ret=%d\n",
 				ret);
-		goto out;
+		goto undo_activate;
 	}
 
 	ret = tracepoint_probe_register(tp_android_vh_filemap_page_mapped, filemap_fault_page_activate, NULL);
 	if (ret != 0) {
 		pr_err("register_trace_android_vh_filemap_page_mapped failed! ret=%d\n",
 				ret);
-		goto out;
+		goto undo_fault;
 	}
 
 	ret = tracepoint_probe_register(tp_android_vh_zap_pte_range_page_remove_rmap, hook_page_remove_rmap_ptes, NULL);
 	if (ret != 0) {
 		pr_err("register_trace_android_vh_zap_pte_range_page_remove_rmap failed! ret=%d\n",
 				ret);
-		goto out;
+		goto undo_mapped;
 	}
 
+	return 0;
+
+undo_mapped:
+	tracepoint_probe_unregister(tp_android_vh_filemap_page_mapped, filemap_fault_page_activate, NULL);
+undo_fault:
+	tracepoint_probe_unregister(tp_android_vh_filemap_fault_pre_page_locked, filemap_fault_page_activate, NULL);
+undo_activate:
+	tracepoint_probe_unregister(tp_android_vh_lru_cache_add_page_activate, lru_cache_add_page_activate, NULL);
+	/* These MM hooks are ordinary, non-rcuidle tracepoints. */
+	synchronize_rcu();
 out:
 	return ret;
 }
@@ -261,6 +272,9 @@ static __nocfi int get_all_symbol(void)
 	return 0;
 }
 
+static struct proc_dir_entry *mglru_debug_entry;
+static bool mglru_hooks_registered;
+
 static int __init mglru_opt_init(void)
 {
 	int ret = 0;
@@ -288,16 +302,18 @@ static int __init mglru_opt_init(void)
 		return ret;
 	}
 
-	/*Create debug entry*/
-	root_dir_entry = proc_mkdir("oplus_mem", NULL);
-	proc_create_single((root_dir_entry ?
-				"mglru_opt_debug" : "oplus_mem/mglru_opt_debug"),
-				0400, root_dir_entry, mglru_proc_stat_show);
-
-
 	ret = register_mglru_opt_vendor_hooks();
 	if (ret != 0)
 		return ret;
+	mglru_hooks_registered = true;
+
+	/* Debug entry is optional; never remove the shared parent. */
+	root_dir_entry = proc_mkdir("oplus_mem", NULL);
+	mglru_debug_entry = proc_create_single((root_dir_entry ?
+				"mglru_opt_debug" : "oplus_mem/mglru_opt_debug"),
+				0400, root_dir_entry, mglru_proc_stat_show);
+	if (!mglru_debug_entry)
+		pr_warn("could not create mglru_opt_debug\n");
 
 	atomic_set(&mglru_opt_enable, true);
 	pr_info("mglru_opt_init succeed!\n");
@@ -306,8 +322,13 @@ static int __init mglru_opt_init(void)
 
 static void __exit mglru_opt_exit(void)
 {
-	unregister_mglru_opt_vendor_hooks();
 	atomic_set(&mglru_opt_enable, false);
+	proc_remove(mglru_debug_entry);
+	if (mglru_hooks_registered) {
+		unregister_mglru_opt_vendor_hooks();
+		synchronize_rcu();
+		mglru_hooks_registered = false;
+	}
 	pr_info("mglru_opt_exit succeed!\n");
 }
 #else

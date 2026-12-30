@@ -9,6 +9,7 @@
 #include <linux/cpufreq.h>
 #include <linux/vmalloc.h>
 #include <linux/proc_fs.h>
+#include <linux/rcupdate.h>
 #include <linux/seq_file.h>
 #include <linux/energy_model.h>
 #include "task_cpustats.h"
@@ -267,15 +268,22 @@ static const struct proc_ops sgefreq_proc_fops = {
 #define TASK_CPUSTATS_FILE "task_info"
 #define TASK_CPUSTATS_PROC_NODE "task_cpustats"
 #define TASK_CPUSTATS_PROC_EXIST_NODE "task_info/task_cpustats"
-static struct proc_dir_entry *task_info;
 static struct proc_dir_entry *task_cpustats;
+static struct proc_dir_entry *task_cpustats_top;
+
+static void proc_task_cpustats_exit(void)
+{
+	/* Only remove entries owned by this module, not shared task_info. */
+	proc_remove(task_cpustats_top);
+	task_cpustats_top = NULL;
+	proc_remove(task_cpustats);
+	task_cpustats = NULL;
+}
 
 static int proc_task_cpustats_init(void)
 {
 	struct proc_dir_entry *proc_entry;
-
-	task_info = NULL;
-	task_cpustats = NULL;
+	struct proc_dir_entry *task_info;
 
 	task_info = proc_mkdir(TASK_CPUSTATS_FILE, NULL);
 
@@ -295,8 +303,8 @@ static int proc_task_cpustats_init(void)
 		goto ERROR_INIT_VERSION;
 	}
 
-	proc_entry = proc_create("task_cpustats", 0666, NULL, &task_cpustats_proc_fops);
-	if (!proc_entry) {
+	task_cpustats_top = proc_create("task_cpustats", 0666, NULL, &task_cpustats_proc_fops);
+	if (!task_cpustats_top) {
 		task_err("create task_cpustats failed\n");
 		goto ERROR_INIT_VERSION;
 	}
@@ -316,7 +324,7 @@ static int proc_task_cpustats_init(void)
 	return 0;
 
 ERROR_INIT_VERSION:
-	remove_proc_entry(TASK_CPUSTATS_PROC_NODE, NULL);
+	proc_task_cpustats_exit();
 	return -EFAULT;
 }
 
@@ -362,13 +370,15 @@ static int __init oplus_task_cpustats_init(void)
 
 	task_cpustats_enable = 0;
 
-	rc = register_vendor_hooks();
-	if (rc != 0)
-		return rc;
-
 	rc = proc_task_cpustats_init();
 	if (rc != 0)
 		return rc;
+
+	rc = register_vendor_hooks();
+	if (rc != 0) {
+		proc_task_cpustats_exit();
+		return rc;
+	}
 
 	return 0;
 }
@@ -387,15 +397,10 @@ static int unregister_vendor_hooks(void)
 
 static void __exit oplus_task_cpustats_exit(void)
 {
+	proc_task_cpustats_exit();
 	unregister_vendor_hooks();
-
-	if (task_cpustats) {
-		remove_proc_entry(TASK_CPUSTATS_PROC_NODE, NULL);
-		task_cpustats = NULL;
-	}
-
-	if (task_info)
-		remove_proc_entry(TASK_CPUSTATS_FILE, NULL);
+	/* account_task_time uses the ordinary (non-rcuidle) trace hook. */
+	synchronize_rcu();
 }
 
 module_init(oplus_task_cpustats_init);
