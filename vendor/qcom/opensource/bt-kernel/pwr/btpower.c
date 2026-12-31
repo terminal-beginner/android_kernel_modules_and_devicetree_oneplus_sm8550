@@ -1733,7 +1733,7 @@ static void __exit btpower_exit(void)
 }
 
 MODULE_LICENSE("GPL v2");
-MODULE_DESCRIPTION("MSM Bluetooth power control driver");
+MODULE_DESCRIPTION("MSM Bluetooth power control driver (incremental build test)");
 
 module_init(btpower_init);
 module_exit(btpower_exit);
