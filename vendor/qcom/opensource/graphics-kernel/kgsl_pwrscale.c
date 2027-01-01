@@ -460,6 +460,7 @@ int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags)
 	struct kgsl_pwrlevel *pwr_level;
 	int  level, b;
 	u32 bus_flag;
+	unsigned int percent_ab;
 	unsigned long ab_mbytes;
 
 	if (device == NULL)
@@ -482,6 +483,7 @@ int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags)
 	bus_flag = device->pwrscale.bus_profile.flag;
 	device->pwrscale.bus_profile.flag = 0;
 	ab_mbytes = device->pwrscale.bus_profile.ab_mbytes;
+	percent_ab = device->pwrscale.bus_profile.percent_ab;
 
 	/*
 	 * Bus devfreq governor has calculated its recomendations
@@ -503,18 +505,19 @@ int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags)
 	else if (pwr_level->bus_freq + pwr->bus_mod > pwr_level->bus_max)
 		pwr->bus_mod = pwr_level->bus_max - pwr_level->bus_freq;
 
-	/* Update bus vote if AB or IB is modified */
-	if ((pwr->bus_mod != b) || (pwr->bus_ab_mbytes != ab_mbytes)) {
-		pwr->bus_percent_ab = device->pwrscale.bus_profile.percent_ab;
-		/*
-		 * When gpu is thermally throttled to its lowest power level,
-		 * drop GPU's AB vote as a last resort to lower CX voltage and
-		 * to prevent thermal reset.
-		 */
-		if (pwr->thermal_pwrlevel != pwr->num_pwrlevels - 1)
-			pwr->bus_ab_mbytes = ab_mbytes;
-		else
-			pwr->bus_ab_mbytes = 0;
+	/*
+	 * Apply the existing thermal AB clamp before comparing votes.
+	 * Otherwise a nonzero governor AB recommendation repeatedly
+	 * differs from the already-clamped zero vote.
+	 */
+	if (pwr->thermal_pwrlevel == pwr->num_pwrlevels - 1)
+		ab_mbytes = 0;
+
+	/* Update bus vote if AB (including percent AB) or IB is modified */
+	if (pwr->bus_mod != b || pwr->bus_ab_mbytes != ab_mbytes ||
+		pwr->bus_percent_ab != percent_ab) {
+		pwr->bus_percent_ab = percent_ab;
+		pwr->bus_ab_mbytes = ab_mbytes;
 		kgsl_bus_update(device, KGSL_BUS_VOTE_ON);
 	}
 
