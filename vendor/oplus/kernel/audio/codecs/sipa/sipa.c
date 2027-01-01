@@ -1519,7 +1519,6 @@ static ssize_t sipa_cmd_show(
 	char *buf)
 {
 	sipa_dev_t *si_pa = (sipa_dev_t *)dev_get_drvdata(cd);
-	char tb[2048];
 	char chip_id = 0;
 	char vals[0x64];
 	int owi_pin_val = 0;
@@ -1527,7 +1526,7 @@ static ssize_t sipa_cmd_show(
 	if (IS_SUPPORT_OWI_TYPE(si_pa->chip_type)) {
 		owi_pin_val = gpio_get_value(si_pa->owi_pin);
 
-		snprintf(tb, 1024, "sipa_cmd_show : \r\n"
+		return scnprintf(buf, 1024, "sipa_cmd_show : \r\n"
 			"channel_num = %u\r\n"
 			"rst_pin = %d,\r\n"
 			"owi_pin = %d,\r\n"
@@ -1536,8 +1535,6 @@ static ssize_t sipa_cmd_show(
 			si_pa->rst_pin,
 			si_pa->owi_pin,
 			si_pa->owi_cur_mode[si_pa->scene], si_pa->owi_delay_us);
-		strcpy(buf, tb);
-		return strlen(buf);
 	}
 
 	if (si_pa->regmap == NULL) {
@@ -1547,9 +1544,8 @@ static ssize_t sipa_cmd_show(
 	}
 
 	if (IS_DIGITAL_PA_TYPE(si_pa->chip_type)) {
-		sipa_91xx_reg_dump(si_pa, tb);
-		strcpy(buf, tb);
-		return strlen(buf);
+		sipa_91xx_reg_dump(si_pa, buf);
+		return strnlen(buf, PAGE_SIZE);
 	}
 
 	switch (si_pa->chip_type) {
@@ -1567,7 +1563,7 @@ static ssize_t sipa_cmd_show(
 	sipa_regmap_read(
 		si_pa->regmap, si_pa->chip_type, 0x00, 0x2f + 1, vals);
 
-	snprintf(tb, 2048, "sipa_cmd_show : \r\n"
+	return scnprintf(buf, 2048, "sipa_cmd_show : \r\n"
 		"channel_num = %u, chip id = 0x%02x \r\n"
 		"      0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f\r\n"
 		"00:  %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\r\n"
@@ -1586,9 +1582,6 @@ static ssize_t sipa_cmd_show(
 		si_pa->rst_pin,
 		si_pa->disable_pin,
 		si_pa->dyn_ud_vdd_port);
-	strcpy(buf, tb);
-
-	return strlen(buf);
 }
 
 static ssize_t sipa_cmd_store(
