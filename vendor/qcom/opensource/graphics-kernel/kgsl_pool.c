@@ -559,13 +559,12 @@ void kgsl_pool_free_page(struct page *page)
 
 	page_order = compound_order(page);
 
-	if (!kgsl_pool_max_pages ||
-			(kgsl_pool_size_total() < kgsl_pool_max_pages)) {
-		pool = _kgsl_get_pool_from_order(page_order);
-		if (pool != NULL  && (pool->page_count < pool->max_pages)) {
-			_kgsl_pool_add_page(pool, page);
-			return;
-		}
+	pool = _kgsl_get_pool_from_order(page_order);
+	if (pool && pool->page_count < pool->max_pages &&
+	    (!kgsl_pool_max_pages ||
+	     kgsl_pool_size_total() < kgsl_pool_max_pages)) {
+		_kgsl_pool_add_page(pool, page);
+		return;
 	}
 
 	/* Give back to system as not added to pool */
