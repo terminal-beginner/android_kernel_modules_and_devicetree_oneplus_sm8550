@@ -9,6 +9,7 @@
 #include <linux/highmem.h>
 #include <linux/mempool.h>
 #include <linux/of.h>
+#include <linux/ratelimit.h>
 #include <linux/scatterlist.h>
 
 #include "kgsl_debugfs.h"
@@ -230,14 +231,20 @@ _kgsl_get_pool_from_order(int order)
 static void
 _kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 {
+	int refs;
+
 	if (!p)
 		return;
 
 	/*
-	 * Sanity check to make sure we don't re-pool a page that
-	 * somebody else has a reference to.
+	 * Never re-pool a page with outstanding references.
+	 * Keep the first stack trace and report repeat occurrences without
+	 * dumping the full module list each time.
 	 */
-	if (WARN_ON(unlikely(page_count(p) > 1))) {
+	refs = page_count(p);
+	if (WARN_ON_ONCE(refs > 1)) {
+		pr_warn_ratelimited("kgsl: skipping pool add: refs=%d order=%u\n",
+				    refs, pool->pool_order);
 		__free_pages(p, pool->pool_order);
 		return;
 	}
