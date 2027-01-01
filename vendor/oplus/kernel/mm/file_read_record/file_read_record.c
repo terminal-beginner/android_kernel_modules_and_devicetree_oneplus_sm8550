@@ -11,6 +11,7 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
 #include <linux/vmalloc.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -106,6 +107,8 @@ typedef struct {
 } io_monitor;
 
 static io_monitor *g_read_monitor = NULL;
+/* Serialize profile reset/finish against proc readers, including user copies. */
+static DEFINE_MUTEX(frr_proc_lock);
 
 /* io info functions */
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
@@ -590,13 +593,14 @@ static void io_monitor_reset(io_monitor *monitor)
 {
 	io_info_buffer_reset(monitor->buf);
 
+	/* Buffers start zeroed; only previously written bytes can be dirty. */
+	memset(monitor->format_buf, 0, monitor->format_buf_cur);
 	monitor->format_buf_cur = 0;
-	memset(monitor->format_buf, 0, monitor->format_buf_size);
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
+	memset(monitor->debug_buf, 0, monitor->debug_buf_cur);
 	monitor->debug_buf_cur = 0;
 	monitor->debug_time_ns = 0;
 	monitor->format_time_ns = 0;
-	memset(monitor->debug_buf, 0, monitor->debug_buf_size);
 #endif
 	monitor->tgid = -1;
 	monitor->status = IO_MONITOR_STATUS_INIT;
@@ -622,7 +626,7 @@ static void io_monitor_record(struct file *file, pgoff_t offset,
 	io_monitor *monitor = get_io_monitor(type);
 
 	/* quick check */
-	if (file == NULL || monitor == NULL ||
+	if (file == NULL || monitor == NULL || !req_size ||
 		monitor->status != IO_MONITOR_STATUS_START)
 		return;
 
@@ -637,10 +641,9 @@ static void io_monitor_record(struct file *file, pgoff_t offset,
 		goto FAIL;
 
 	/* repeat check */
-	if (!io_monitor_record_check(monitor, target_tgid)) {
-		pr_err("io_monitor_record_check fail\n");
+	/* A concurrent STOP/RESET between the quick check and lock is normal. */
+	if (!io_monitor_record_check(monitor, target_tgid))
 		goto FAIL;
-	}
 
 	if (!io_info_buffer_record(monitor->buf, file, offset, req_size)) {
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
@@ -870,16 +873,18 @@ static ssize_t oplus_frr_write(struct file *file, const char __user *buf,
 	} else {
 		tgid = pid;
 	}
+	mutex_lock(&frr_proc_lock);
 	ret = io_monitor_status_set((io_monitor_status)status,
 							  IO_MONITOR_TYPE_READ,
 							  tgid);
+	mutex_unlock(&frr_proc_lock);
 	if (status != IO_MONITOR_STATUS_RESET)
 		put_task_struct(task);
 
 	return ret ? count : -FRR_ESTATUS;
 }
 
-ssize_t oplus_frr_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
+static ssize_t __oplus_frr_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 	io_monitor *monitor = NULL;
 	ssize_t  len = 0;
@@ -924,13 +929,23 @@ ssize_t oplus_frr_read(struct file *file, char __user *buf, size_t count, loff_t
 	return len;
 }
 
+ssize_t oplus_frr_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
+{
+	ssize_t ret;
+
+	mutex_lock(&frr_proc_lock);
+	ret = __oplus_frr_read(file, buf, count, ppos);
+	mutex_unlock(&frr_proc_lock);
+	return ret;
+}
+
 static const struct proc_ops oplus_frr_fops = {
 	.proc_read    = oplus_frr_read,
 	.proc_write   = oplus_frr_write,
 };
 
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
-static int oplus_frr_debug_show(struct seq_file *m, void *v)
+static int __oplus_frr_debug_show(struct seq_file *m, void *v)
 {
 	io_monitor *monitor = get_io_monitor(IO_MONITOR_TYPE_READ);
 	char *s_pos, *e_pos;
@@ -958,6 +973,16 @@ static int oplus_frr_debug_show(struct seq_file *m, void *v)
 	}
 	seq_printf(m, "===============================================\n");
 	return 0;
+}
+
+static int oplus_frr_debug_show(struct seq_file *m, void *v)
+{
+	int ret;
+
+	mutex_lock(&frr_proc_lock);
+	ret = __oplus_frr_debug_show(m, v);
+	mutex_unlock(&frr_proc_lock);
+	return ret;
 }
 
 static int oplus_frr_debug_open(struct inode *inode, struct file *file)
