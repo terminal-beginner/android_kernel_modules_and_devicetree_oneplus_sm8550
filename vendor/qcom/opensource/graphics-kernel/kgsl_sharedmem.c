@@ -1827,7 +1827,13 @@ void dump_kgsl_process_mem_detail(struct kgsl_process_private *priv)
     int i = 0;
     int id = 0;
     struct kgsl_mem_entry *entry = NULL;
-    uint64_t memtype_detail[KGSL_MEMTYPE_KERNEL + 1] = {0};
+    uint64_t *memtype_detail;
+
+    /* Diagnostic path can run under memory pressure; never enter reclaim. */
+    memtype_detail = kcalloc(KGSL_MEMTYPE_KERNEL + 1,
+            sizeof(*memtype_detail), GFP_NOWAIT | __GFP_NOWARN);
+    if (!memtype_detail)
+        return;
     spin_lock(&priv->mem_lock);
     for (entry = idr_get_next(&priv->mem_idr, &id); entry;
         id++, entry = idr_get_next(&priv->mem_idr, &id)) {
@@ -1850,5 +1856,6 @@ void dump_kgsl_process_mem_detail(struct kgsl_process_private *priv)
             osvelte_info("%-16d %-5llu\n", i, memtype_detail[i] / SZ_1K);
         }
     }
+    kfree(memtype_detail);
 }
 #endif /* CONFIG_OPLUS_FEATURE_MM_OSVELTE */
