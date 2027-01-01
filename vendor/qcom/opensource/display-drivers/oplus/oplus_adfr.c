@@ -1233,7 +1233,7 @@ int oplus_adfr_property_update(void *sde_connector, void *sde_connector_state, i
 
 			end:
 			/* latest setting */
-			ADFR_INFO("auto_mode:%u[%d],fakeframe:%u[%d],sa_min_fps:%u[%d],sw_fps:%u,handled:0x%02x\n",
+			ADFR_DEBUG("auto_mode:%u[%d],fakeframe:%u[%d],sa_min_fps:%u[%d],sw_fps:%u,handled:0x%02x\n",
 						p_oplus_adfr_params->auto_mode, p_oplus_adfr_params->auto_mode_updated,
 							p_oplus_adfr_params->fakeframe, p_oplus_adfr_params->fakeframe_updated,
 								p_oplus_adfr_params->sa_min_fps, p_oplus_adfr_params->sa_min_fps_updated,
