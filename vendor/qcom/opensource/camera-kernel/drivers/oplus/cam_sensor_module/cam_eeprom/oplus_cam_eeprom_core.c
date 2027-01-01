@@ -492,8 +492,14 @@ int32_t EEPROM_Sem1217sWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 	uint32_t  star_addr = 0x0000;
 	int32_t  m_eeprom_size;
 	struct cam_sensor_i2c_reg_setting  i2c_reg_settings;
-	struct cam_sensor_i2c_reg_array    i2c_reg_arrays[WRITE_SEM1217_EEPROM_MAX_LENGTH];
+	struct cam_sensor_i2c_reg_array    *i2c_reg_arrays;
 	struct cam_sensor_i2c_reg_array    i2c_reg_array;
+
+	/* Allocate before touching EEPROM write protection. */
+	i2c_reg_arrays = kcalloc(WRITE_SEM1217_EEPROM_MAX_LENGTH,
+				 sizeof(*i2c_reg_arrays), GFP_KERNEL);
+	if (!i2c_reg_arrays)
+		return -ENOMEM;
 
 	CAM_INFO(CAM_EEPROM, "entry write eeprom");
 
@@ -511,7 +517,7 @@ int32_t EEPROM_Sem1217sWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 		rc = camera_io_dev_write(&e_ctrl->io_master_info, &i2c_reg_settings);
 		if (rc) {
 			CAM_ERR(CAM_EEPROM, "write ois off failed rc %d",rc);
-			return rc;
+			goto free_arrays;
 		}
 		//af off
 		i2c_reg_settings.size = 1;
@@ -524,7 +530,7 @@ int32_t EEPROM_Sem1217sWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 		rc = camera_io_dev_write(&e_ctrl->io_master_info, &i2c_reg_settings);
 		if (rc) {
 			CAM_ERR(CAM_EEPROM, "write af off failed rc %d",rc);
-			return rc;
+			goto free_arrays;
 		}
 		//disable write protection
 		i2c_reg_settings.size = 1;
@@ -544,14 +550,14 @@ int32_t EEPROM_Sem1217sWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 			cam_write_eeprom->eepromName,i2c_reg_array.reg_data,i2c_reg_array.reg_addr,readcalibData);
 		if (rc) {
 			CAM_ERR(CAM_EEPROM, "read WRPaddr failed rc %d",rc);
-			return rc;
+			goto free_arrays;
 		}
 
 		if (readcalibData != i2c_reg_array.reg_data) {
 			rc = camera_io_dev_write(&e_ctrl->io_master_info, &i2c_reg_settings);
 			if (rc) {
 				CAM_ERR(CAM_EEPROM, "write WRPaddr failed rc %d",rc);
-				return rc;
+				goto free_arrays;
 			}
 			CAM_INFO(CAM_EEPROM, "write!cam: WRPaddr: 0x%x", readcalibData);
 			msleep(30);
@@ -584,7 +590,7 @@ int32_t EEPROM_Sem1217sWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 		rc = camera_io_dev_write_continuous(&e_ctrl->io_master_info, &i2c_reg_settings, 1);
 		if (rc) {
 			CAM_ERR(CAM_EEPROM, "eeprom write failed rc %d", rc);
-			return rc;
+			goto free_arrays;
 		}
 	}
 
@@ -606,19 +612,21 @@ int32_t EEPROM_Sem1217sWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 			cam_write_eeprom->eepromName,i2c_reg_array.reg_data,i2c_reg_array.reg_addr,readcalibData);
 		if (rc) {
 			CAM_ERR(CAM_EEPROM, "read WRPaddr failed rc %d",rc);
-			return rc;
+			goto free_arrays;
 		}
 		if(readcalibData != i2c_reg_array.reg_data) {
 		rc = camera_io_dev_write(&e_ctrl->io_master_info, &i2c_reg_settings);
 		if (rc) {
 			CAM_ERR(CAM_EEPROM, "write WRPaddr failed rc %d",rc);
-			return rc;
+			goto free_arrays;
 		}
 		CAM_INFO(CAM_EEPROM, "write!cam: WRPaddr: 0x%x", readcalibData);
 		}
 	}
 	CAM_INFO(CAM_EEPROM, "exit write eeprom !!!");
 
+free_arrays:
+	kfree(i2c_reg_arrays);
 	return rc;
 }
 
