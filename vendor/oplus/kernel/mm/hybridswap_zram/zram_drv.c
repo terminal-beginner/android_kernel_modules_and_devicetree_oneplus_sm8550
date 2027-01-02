@@ -204,7 +204,7 @@ static ssize_t initstate_show(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 
 	down_read(&zram->init_lock);
-	val = init_done(zram);
+	val = !!init_done(zram);
 	up_read(&zram->init_lock);
 
 	return scnprintf(buf, PAGE_SIZE, "%u\n", val);

@@ -2551,7 +2551,7 @@ static int hybridswap_core_init(struct zram *zram)
 		hybridswap_global_setting_deinit();
 	}
 
-	return 0;
+	return ret;
 }
 
 int hybridswap_set_enable_init(bool en)
@@ -2620,40 +2620,59 @@ ssize_t hybridswap_core_enable_show(struct device *dev,
 ssize_t backing_dev_store(struct device *dev,
 			  struct device_attribute *attr, const char *buf, size_t len)
 {
-	struct zram *zram;
-	int ret = 0;
+	struct zram *zram = dev_to_zram(dev);
+	char path[DEVICE_NAME_LEN];
+	int ret;
 
-	if (len > (DEVICE_NAME_LEN - 1)) {
-		log_err("buf %s len %zu is too long\n", buf, len);
+	/* "chp" is an Oplus mode selector, not a storage pathname.
+	 * This 4K driver has no CHP swap disk. Never advertise a fake backend.
+	 */
+	if (sysfs_streq(buf, "chp"))
+		return -EOPNOTSUPP;
+
+	if (!len || len >= sizeof(path) || memchr(buf, '\0', len))
 		return -EINVAL;
-	}
 
-	memcpy(loop_device, buf, len);
-	loop_device[len] = '\0';
+	memcpy(path, buf, len);
+	path[len] = '\0';
+	strim(path);
+	if (!path[0] || path[0] != '/')
+		return -EINVAL;
 
-	zram = dev_to_zram(dev);
 	down_write(&zram->init_lock);
-	if (zram->disksize == 0) {
-		log_err("disksize is 0\n");
+	if (!zram->disksize || zram != zram_arr[ZRAM_TYPE_BASEPAGE]) {
+		ret = -EINVAL;
 		goto out;
 	}
 
+	/* Do not reinitialize live global state or lose a valid backend. */
+	if (zram->bdev || global_settings.stat) {
+		ret = zram->bdev && !strcmp(loop_device, path) ? 0 : -EBUSY;
+		goto out;
+	}
+
+	strscpy(loop_device, path, sizeof(loop_device));
 	ret = hybridswap_core_init(zram);
 	if (ret)
-		log_err("core_init init failed\n");
+		memset(loop_device, 0, sizeof(loop_device));
 
 out:
 	up_write(&zram->init_lock);
+	if (ret)
+		return ret;
 	return len;
 }
 
 ssize_t backing_dev_show(struct device *dev,
 			 struct device_attribute *attr, char *buf)
 {
-	int len = 0;
+	struct zram *zram = dev_to_zram(dev);
+	ssize_t len;
 
-	len = sprintf(buf, "%s\n", loop_device);
-
+	down_read(&zram->init_lock);
+	len = scnprintf(buf, PAGE_SIZE, "%s\n",
+			zram->bdev ? loop_device : "none");
+	up_read(&zram->init_lock);
 	return len;
 }
 

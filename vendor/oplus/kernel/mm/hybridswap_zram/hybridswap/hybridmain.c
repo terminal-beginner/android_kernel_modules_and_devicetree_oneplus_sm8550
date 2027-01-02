@@ -1239,6 +1239,11 @@ static int hybridswap_enable(struct zram **zram_arr)
 	int ret = 0;
 
 	if (hybridswap_enabled) {
+		/* A real backing device may have been configured after swapd. */
+#ifdef CONFIG_HYBRIDSWAP_CORE
+		if (zram_arr[ZRAM_TYPE_BASEPAGE]->bdev && !hybridswap_core_enabled())
+			return hybridswap_core_enable();
+#endif
 		log_warn("enabled is true\n");
 		return ret;
 	}
@@ -1251,7 +1256,7 @@ static int hybridswap_enable(struct zram **zram_arr)
 #endif
 
 #if defined(CONFIG_HYBRIDSWAP_CORE)
-	if (!chp_supported || nandswapV2_supported()) {
+	if (zram_arr[ZRAM_TYPE_BASEPAGE]->bdev) {
 		ret = hybridswap_core_enable();
 		if (ret)
 			goto hybridswap_core_enable_fail;
